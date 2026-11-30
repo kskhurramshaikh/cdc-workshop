@@ -9,6 +9,8 @@ runs locally; nothing here makes a network call.
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
+
 from .context_map import ContextMap
 from .model_backend import ModelBackend, NoOpModelBackend, Span
 from .patterns import (
@@ -18,6 +20,87 @@ from .patterns import (
     STRUCTURED_PATTERNS,
     find_contextual_person_spans,
 )
+
+# ---------------------------------------------------------------------------
+# Cross-occurrence redaction consistency.
+#
+# Found live on a real ZTBL statement: the same account-holder header
+# repeats verbatim across many account pages in one combined statement.
+# Layer 1 (the model) isn't guaranteed to classify an identical string the
+# same way on every occurrence it's shown within one document — nothing
+# about a single whole-document model call makes that consistent. Result: a
+# name or address caught and pseudonymised on its first occurrence came
+# back as plain, unredacted text on a later verbatim repeat of the exact
+# same line in the exact same document ("Abdul Latif" leaked this way).
+#
+# This was first fixed for the Render-hosted remote-detection client
+# (cdc-mcp-server/remote_detector.py's _propagate_known_pii_values), which
+# protects documents chunked and sent to the Sarhad service over MCP. That
+# left the in-process path used by this filter itself (the local
+# model_backend, called directly via _collect_spans — no chunking, no
+# client involved) with no equivalent protection: the same model
+# inconsistency can occur there too, on one single-shot call over the full
+# text, and the real ZTBL leak above came in exactly through this
+# in-process path, not the remote one. Fixing it once here, in
+# _collect_spans itself, covers both the in-process redact() path and the
+# collect_spans() entry point the Render host uses — nothing upstream of
+# this needs to change.
+#
+# Deterministic consistency pass over already-detected spans: once ANY
+# span flags an exact substring as PII, every other verbatim occurrence of
+# that same substring in the document is treated as PII too, using
+# whichever category was flagged most often for it. Can't invent a
+# category neither Layer 1 nor Layer 2 ever found; only makes an
+# already-made detection decision consistent across repeats.
+_MIN_PROPAGATION_LEN = 6  # shorter than this risks catching ordinary
+                           # repeated words; every real PII value in this
+                           # corpus (names, IBANs, account/branch numbers,
+                           # addresses) comfortably clears it.
+
+
+def _propagate_known_pii_values(text: str, spans: list[Span]) -> list[Span]:
+    if not spans:
+        return spans
+
+    # Only propagate values that look like actual PII content, not an
+    # ordinary repeated word/label (e.g. "Voucher", "RTGS OUTFLOW"): every
+    # real PII span text in this corpus contains a digit or an uppercase
+    # letter, so a value that's purely lowercase letters/spaces is
+    # excluded. (islower() is False for strings with no cased characters
+    # at all, e.g. pure digits — so numeric values like account/branch
+    # numbers still qualify.)
+    category_by_text: dict[str, Counter] = defaultdict(Counter)
+    for span in spans:
+        if len(span.text) >= _MIN_PROPAGATION_LEN and not span.text.islower():
+            category_by_text[span.text][span.category] += 1
+
+    if not category_by_text:
+        return spans
+
+    claimed = [(s.start, s.end) for s in spans]
+
+    def _overlaps(start: int, end: int) -> bool:
+        return any(not (end <= cs or start >= ce) for cs, ce in claimed)
+
+    extra_spans: list[Span] = []
+    for value, counts in category_by_text.items():
+        category = counts.most_common(1)[0][0]
+        search_start = 0
+        while True:
+            idx = text.find(value, search_start)
+            if idx == -1:
+                break
+            end = idx + len(value)
+            if not _overlaps(idx, end):
+                extra_spans.append(Span(start=idx, end=end, category=category, text=value))
+                claimed.append((idx, end))
+            search_start = idx + 1
+
+    if not extra_spans:
+        return spans
+    merged = spans + extra_spans
+    merged.sort(key=lambda s: s.start)
+    return merged
 
 
 class PrivacyFilter:
@@ -104,6 +187,7 @@ class PrivacyFilter:
             spans.append(span)
             claimed.append((span.start, span.end))
 
+        spans = _propagate_known_pii_values(text, spans)
         spans.sort(key=lambda s: s.start)
         return spans
 

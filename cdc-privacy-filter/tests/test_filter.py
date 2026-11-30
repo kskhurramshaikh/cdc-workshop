@@ -4,6 +4,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from cdc_privacy_filter import ContextMap, PrivacyFilter
+from cdc_privacy_filter.model_backend import Span
 
 # Real excerpts (anonymised line context) from the CDC sample set, used to
 # make sure the regex layer actually fires against production-shaped text.
@@ -334,6 +335,75 @@ def test_second_pass_uc2_fund_names_redacted():
         "PENSION FUND EQUITY SUBFUND",
     ):
         assert leaked not in redacted
+
+
+# Found live on a real ZTBL statement, in the in-process redact() path
+# specifically (no chunking, no remote client involved): the same
+# account-holder header repeats verbatim across many account pages, and
+# came back pseudonymised on its first occurrence but as plain text on a
+# later verbatim repeat. These mirror the equivalent regression tests
+# already in cdc-mcp-server/tests/test_remote_detector.py for the
+# Render-hosted client's own propagation pass — this is the same fix
+# ported to the in-process path (_collect_spans, used by both redact()
+# and collect_spans()).
+
+def test_propagate_fills_in_missed_repeat_of_same_value():
+    # Simulate exactly the live failure: a name caught by the model on its
+    # first appearance only. Use a NoOpModelBackend-free filter but inject
+    # the "model" detection ourselves via a fake backend that only tags
+    # the first occurrence, to isolate the propagation pass from whether
+    # the real model happens to be consistent on this particular string.
+    class _FirstOccurrenceOnlyBackend:
+        def detect(self, text):
+            idx = text.find("Abdul Latif")
+            if idx == -1:
+                return []
+            return [Span(start=idx, end=idx + len("Abdul Latif"), category="PERSON", text="Abdul Latif")]
+
+    text = (
+        "Title: Abdul Latif Available Balance: 1.00\n"
+        "more lines in between\n"
+        "Title: Abdul Latif Available Balance: 2.00\n"
+    )
+    pf = PrivacyFilter(context_map=ContextMap(), model_backend=_FirstOccurrenceOnlyBackend())
+    redacted = pf.redact(text)
+    assert "Abdul Latif" not in redacted
+    assert redacted.count("[PERSON_001]") == 2
+
+
+def test_propagate_does_not_duplicate_already_caught_spans():
+    class _BothOccurrencesBackend:
+        def detect(self, text):
+            spans = []
+            start = 0
+            while True:
+                idx = text.find("Abdul Latif", start)
+                if idx == -1:
+                    break
+                spans.append(Span(start=idx, end=idx + len("Abdul Latif"), category="PERSON", text="Abdul Latif"))
+                start = idx + 1
+            return spans
+
+    text = "Title: Abdul Latif\nTitle: Abdul Latif\n"
+    pf = PrivacyFilter(context_map=ContextMap(), model_backend=_BothOccurrencesBackend())
+    redacted = pf.redact(text)
+    assert redacted.count("[PERSON_001]") == 2
+    assert "Abdul Latif" not in redacted
+
+
+def test_propagate_ignores_short_or_lowercase_values():
+    class _LowercaseWordBackend:
+        def detect(self, text):
+            idx = text.find("voucher")
+            return [Span(start=idx, end=idx + len("voucher"), category="MISC", text="voucher")]
+
+    text = "voucher voucher voucher\n"
+    pf = PrivacyFilter(context_map=ContextMap(), model_backend=_LowercaseWordBackend())
+    redacted = pf.redact(text)
+    # Only the one span the backend itself found gets pseudonymised — the
+    # other two bare "voucher" occurrences must NOT be propagated to.
+    assert redacted.count("[MISC_") == 1
+    assert redacted.count("voucher") == 2
 
 
 def test_labeled_account_number_variants_redacted():
