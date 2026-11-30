@@ -81,6 +81,70 @@ _RECONNECT_DELAY_SECONDS = 2
 _DEFAULT_POOL_SIZE = 4
 _POOL_SIZE = max(1, int(os.environ.get("SARHAD_CLIENT_CONCURRENCY", _DEFAULT_POOL_SIZE)))
 
+# ---------------------------------------------------------------------------
+# Large-document chunking.
+#
+# detect_pii's inference time scales with how much text is in one call.
+# The connection-pool work above fixed *several documents* queuing behind
+# each other; it does nothing for *one* document whose own text is big
+# enough that a single detect_pii call on it takes longer than
+# _SUBMIT_TIMEOUT_SECONDS to finish (the plain "ZTBL" statement being the
+# known case — a large statement with far more transaction lines than the
+# short "-1/-2/-3" variants). That document was confirmed via Render's own
+# CPU/memory metrics to genuinely finish the computation, just ~30-60s
+# after this client had already given up and closed the connection.
+#
+# Fix: split the text into line-aligned chunks before calling detect_pii,
+# so no single call's text is large enough to risk the timeout regardless
+# of overall document length, then merge the per-chunk spans back with
+# their offsets corrected to the original text. Chunks of the same
+# document are dispatched concurrently across the connection pool (not
+# serially), so a large document also finishes faster end to end instead
+# of paying its chunk count in serial latency.
+#
+# Chunking splits only at line boundaries (never mid-line), because every
+# PII item this corpus produces (IBAN, account number, CNIC, name) sits
+# within a single line of the pdftotext -layout output — splitting there
+# can't cut an entity in half. A document that fits in one chunk takes
+# the exact same single-call path as before (no behavior change, no
+# concurrency overhead) for the common case.
+_DEFAULT_CHUNK_CHARS = 6000  # conservative: keeps a chunk's own detect_pii call
+                              # well clear of _SUBMIT_TIMEOUT_SECONDS even on a
+                              # cold instance; model throughput isn't formally
+                              # benchmarked yet (see architecture-sizing.md), so
+                              # this favors safety over fewer, larger chunks.
+_MAX_CHUNK_CHARS = max(500, int(os.environ.get("SARHAD_CHUNK_CHARS", _DEFAULT_CHUNK_CHARS)))
+
+
+def _split_into_chunks(text: str, max_chars: int) -> list[tuple[int, str]]:
+    """Split text into (offset, chunk_text) pieces of at most max_chars,
+    breaking only at line boundaries. A single line longer than max_chars
+    is kept whole as its own (oversized) chunk rather than split mid-line,
+    since cutting mid-line risks cutting a PII entity in half."""
+    n = len(text)
+    if n <= max_chars:
+        return [(0, text)]
+
+    chunks: list[tuple[int, str]] = []
+    start = 0
+    while start < n:
+        target = start + max_chars
+        if target >= n:
+            chunks.append((start, text[start:]))
+            break
+        split_at = text.rfind("\n", start, target)
+        if split_at <= start:
+            # No newline between start and target (one very long line) —
+            # extend forward to the next newline instead of cutting it.
+            split_at = text.find("\n", target)
+            if split_at == -1:
+                chunks.append((start, text[start:]))
+                break
+        split_at += 1  # keep the newline with the preceding chunk
+        chunks.append((start, text[start:split_at]))
+        start = split_at
+    return chunks
+
 
 class RemoteDetectionError(RuntimeError):
     """Raised when Sarhad can't be reached or returns an error. Callers
@@ -227,8 +291,43 @@ def _get_pool(base_url: str, api_key: str | None) -> _ConnectionPool:
 
 def detect_remote(text: str, base_url: str, api_key: str | None) -> list[Span]:
     pool = _get_pool(base_url, api_key)
+    chunks = _split_into_chunks(text, _MAX_CHUNK_CHARS)
     try:
-        return pool.submit(text)
+        if len(chunks) == 1:
+            # Common case (most documents): identical to the pre-chunking
+            # code path, no thread-pool overhead.
+            _, chunk_text = chunks[0]
+            return pool.submit(chunk_text)
+
+        # Large document: dispatch every chunk concurrently across the
+        # pool rather than one at a time, so a big document's own chunks
+        # don't serialize behind each other (that would just reintroduce
+        # a timeout risk at a bigger chunk count, and would waste the
+        # multi-connection pool this document could otherwise spread
+        # across). max_workers is capped at the pool size — more than
+        # that just queues on a connection that's already busy.
+        print(
+            f"[remote_detector] large document ({len(text)} chars) split into "
+            f"{len(chunks)} chunks for detect_pii.",
+            file=sys.stderr,
+        )
+        all_spans: list[Span] = []
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(len(chunks), _POOL_SIZE), thread_name_prefix="sarhad-chunk"
+        ) as executor:
+            future_to_offset = {
+                executor.submit(pool.submit, chunk_text): offset
+                for offset, chunk_text in chunks
+            }
+            for fut in concurrent.futures.as_completed(future_to_offset):
+                offset = future_to_offset[fut]
+                chunk_spans = fut.result()  # re-raises here if this chunk's call failed
+                all_spans.extend(
+                    span._replace(start=span.start + offset, end=span.end + offset)
+                    for span in chunk_spans
+                )
+        all_spans.sort(key=lambda s: s.start)
+        return all_spans
     except McpError as exc:
         raise RemoteDetectionError(f"Sarhad returned an error: {exc!r}") from exc
     except Exception as exc:  # noqa: BLE001 — network/connection/timeout errors
