@@ -1,5 +1,6 @@
 fastmcp>=4.2
 pypdf>=6.0
+openpyxl>=3.1
 
 # When RENDER_PRIVACY_FILTER_URL is set, remote_detector.py talks to
 # Sarhad (render-service/) as an MCP client over streamable HTTP — no

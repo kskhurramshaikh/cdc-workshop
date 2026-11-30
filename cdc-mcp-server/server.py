@@ -34,7 +34,18 @@ from cdc_privacy_filter import (  # noqa: E402
     default_model_backend,
 )
 
-from pdf_extract import extract_text  # noqa: E402
+from pdf_extract import extract_text as _extract_pdf_text  # noqa: E402
+from xlsx_extract import extract_text as _extract_xlsx_text  # noqa: E402
+
+
+def extract_text(doc_path: Path) -> str:
+    """Dispatch to the right extractor by file extension. Both return
+    plain text; everything downstream (Layer 1 + Layer 2 redaction) is
+    identical regardless of source format."""
+    if doc_path.suffix.lower() == ".xlsx":
+        return _extract_xlsx_text(doc_path)
+    return _extract_pdf_text(doc_path)
+
 
 BASE = Path(__file__).resolve().parent
 UC1_BILLS = BASE / "mock_data" / "uc1" / "bills"
