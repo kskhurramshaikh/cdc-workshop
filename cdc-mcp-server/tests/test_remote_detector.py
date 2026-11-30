@@ -1,11 +1,14 @@
 """
-Regression tests for remote_detector.py's large-document chunking.
+Regression tests for remote_detector.py's large-document chunking and
+cross-chunk redaction-consistency pass.
 
-Covers: _split_into_chunks never cuts a line in half, and detect_remote
+Covers: _split_into_chunks never cuts a line in half, detect_remote
 correctly offsets + merges spans from chunked calls back into the
-original text's coordinate space. These run with no network and no
-model — _ConnectionPool/_PersistentConnection are monkeypatched out so
-only the chunking/offsetting logic under test actually runs.
+original text's coordinate space, and _propagate_known_pii_values closes
+the gap where the same PII string is caught on one occurrence but missed
+on a verbatim repeat elsewhere in the document. These run with no
+network and no model — _ConnectionPool/_PersistentConnection are
+monkeypatched out so only the logic under test actually runs.
 """
 
 import os
@@ -133,3 +136,71 @@ def test_detect_remote_propagates_chunk_failure(monkeypatch):
 
     with pytest.raises(rd.RemoteDetectionError):
         rd.detect_remote(text, base_url="https://example.invalid", api_key=None)
+
+
+# -- _propagate_known_pii_values / cross-chunk consistency -----------------
+
+def test_propagate_fills_in_missed_repeat_of_same_value():
+    # "Abdul Latif" caught on its first appearance, missed on a verbatim
+    # repeat later in the same document — the exact ZTBL failure mode.
+    text = (
+        "Title: Abdul Latif Available Balance: 1.00\n"
+        "more lines in between\n"
+        "Title: Abdul Latif Available Balance: 2.00\n"
+    )
+    first_idx = text.index("Abdul Latif")
+    span = Span(start=first_idx, end=first_idx + len("Abdul Latif"), category="PERSON", text="Abdul Latif")
+
+    result = rd._propagate_known_pii_values(text, [span])
+
+    assert len(result) == 2
+    for s in result:
+        assert s.text == "Abdul Latif"
+        assert s.category == "PERSON"
+        assert text[s.start:s.end] == "Abdul Latif"
+
+
+def test_propagate_does_not_duplicate_already_caught_spans():
+    text = "IBAN PK00BLOC0001 and again IBAN PK00BLOC0001\n"
+    idx1 = text.index("PK00BLOC0001")
+    idx2 = text.index("PK00BLOC0001", idx1 + 1)
+    span1 = Span(start=idx1, end=idx1 + 12, category="IBAN", text="PK00BLOC0001")
+    span2 = Span(start=idx2, end=idx2 + 12, category="IBAN", text="PK00BLOC0001")
+
+    result = rd._propagate_known_pii_values(text, [span1, span2])
+
+    # both occurrences were already independently caught — nothing to add
+    assert len(result) == 2
+    assert sorted(s.start for s in result) == sorted([idx1, idx2])
+
+
+def test_propagate_ignores_short_or_lowercase_values():
+    text = "voucher voucher voucher\n"
+    span = Span(start=0, end=len("voucher"), category="MISC", text="voucher")
+    # "voucher" is 7 chars (>= _MIN_PROPAGATION_LEN) but all-lowercase —
+    # an ordinary repeated word, not something that looks like PII — so
+    # it must not get propagated to its other bare occurrences.
+    result = rd._propagate_known_pii_values(text, [span])
+    assert result == [span]
+
+
+def test_propagate_uses_majority_category_on_conflicting_detections():
+    text = "AHMED KHAN here, AHMED KHAN there, AHMED KHAN again\n"
+    idxs = []
+    start = 0
+    for _ in range(3):
+        idx = text.index("AHMED KHAN", start)
+        idxs.append(idx)
+        start = idx + 1
+    spans = [
+        Span(start=idxs[0], end=idxs[0] + 10, category="PERSON", text="AHMED KHAN"),
+        Span(start=idxs[1], end=idxs[1] + 10, category="PERSON", text="AHMED KHAN"),
+        Span(start=idxs[2], end=idxs[2] + 10, category="ORG", text="AHMED KHAN"),
+    ]
+    # Only 2 of the 3 occurrences are in `spans` here to force propagation
+    # to actually add the missing one; give it the two already-detected
+    # plus a text with a 4th bare occurrence to fill in.
+    text_with_extra = text + "AHMED KHAN once more\n"
+    result = rd._propagate_known_pii_values(text_with_extra, spans)
+    new_span = [s for s in result if s.start not in idxs][0]
+    assert new_span.category == "PERSON"  # majority of the 3 inputs (2 PERSON vs 1 ORG)

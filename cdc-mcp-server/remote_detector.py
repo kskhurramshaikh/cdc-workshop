@@ -61,6 +61,7 @@ import itertools
 import os
 import sys
 import threading
+from collections import Counter, defaultdict
 
 from fastmcp import Client
 from fastmcp.client.auth import BearerAuth
@@ -144,6 +145,82 @@ def _split_into_chunks(text: str, max_chars: int) -> list[tuple[int, str]]:
         chunks.append((start, text[start:split_at]))
         start = split_at
     return chunks
+
+
+# ---------------------------------------------------------------------------
+# Cross-chunk redaction consistency.
+#
+# Found live on the first real ZTBL run after chunking shipped: the same
+# account-holder header repeats verbatim across many account pages in one
+# combined statement PDF. The model-backed Layer 1 half of detect_pii
+# isn't guaranteed to classify an identical string the same way every
+# single time it's shown it — especially now that chunking means each
+# repeat is seen with different (and sometimes less) surrounding context
+# than a single whole-document call would have given it. Result: a name
+# or address caught and pseudonymised on its first occurrence came back
+# as plain, unredacted text on a later repeat of the exact same line in
+# the exact same document.
+#
+# Fix: once ANY chunk's detect_pii call flags a given exact substring as
+# PII, treat every other verbatim occurrence of that same substring in
+# the full document as PII too, using whichever category was flagged
+# most often for it. This is a deterministic consistency pass over
+# detect_pii's own output — it cannot invent a PII category neither
+# Layer 1 nor Layer 2 ever found at all; it only makes an
+# already-made detection decision consistent across repeats of the
+# same text. Runs for every document (not only chunked ones): it's a
+# no-op when nothing repeats, and it hardens the same latent model
+# inconsistency even for a document that happened to fit in one chunk.
+_MIN_PROPAGATION_LEN = 6  # shorter than this risks catching ordinary
+                           # repeated words; every real PII value in this
+                           # corpus (names, IBANs, account/branch numbers,
+                           # addresses) comfortably clears it.
+
+
+def _propagate_known_pii_values(text: str, spans: list[Span]) -> list[Span]:
+    if not spans:
+        return spans
+
+    # Only propagate values that look like actual PII content, not an
+    # ordinary repeated word/label (e.g. "Voucher", "RTGS OUTFLOW"):
+    # every real PII span text in this corpus contains a digit or an
+    # uppercase letter, so a value that's purely lowercase letters/spaces
+    # is excluded. (islower() is False for strings with no cased
+    # characters at all, e.g. pure digits — so numeric values like
+    # account/branch numbers still qualify.)
+    category_by_text: dict[str, Counter] = defaultdict(Counter)
+    for span in spans:
+        if len(span.text) >= _MIN_PROPAGATION_LEN and not span.text.islower():
+            category_by_text[span.text][span.category] += 1
+
+    if not category_by_text:
+        return spans
+
+    claimed = [(s.start, s.end) for s in spans]
+
+    def _overlaps(start: int, end: int) -> bool:
+        return any(not (end <= cs or start >= ce) for cs, ce in claimed)
+
+    extra_spans: list[Span] = []
+    for value, counts in category_by_text.items():
+        category = counts.most_common(1)[0][0]
+        search_start = 0
+        while True:
+            idx = text.find(value, search_start)
+            if idx == -1:
+                break
+            end = idx + len(value)
+            if not _overlaps(idx, end):
+                new_span = Span(start=idx, end=end, category=category, text=value)
+                extra_spans.append(new_span)
+                claimed.append((idx, end))
+            search_start = idx + 1
+
+    if not extra_spans:
+        return spans
+    merged = spans + extra_spans
+    merged.sort(key=lambda s: s.start)
+    return merged
 
 
 class RemoteDetectionError(RuntimeError):
@@ -297,7 +374,8 @@ def detect_remote(text: str, base_url: str, api_key: str | None) -> list[Span]:
             # Common case (most documents): identical to the pre-chunking
             # code path, no thread-pool overhead.
             _, chunk_text = chunks[0]
-            return pool.submit(chunk_text)
+            spans = pool.submit(chunk_text)
+            return _propagate_known_pii_values(text, spans)
 
         # Large document: dispatch every chunk concurrently across the
         # pool rather than one at a time, so a big document's own chunks
@@ -327,7 +405,7 @@ def detect_remote(text: str, base_url: str, api_key: str | None) -> list[Span]:
                     for span in chunk_spans
                 )
         all_spans.sort(key=lambda s: s.start)
-        return all_spans
+        return _propagate_known_pii_values(text, all_spans)
     except McpError as exc:
         raise RemoteDetectionError(f"Sarhad returned an error: {exc!r}") from exc
     except Exception as exc:  # noqa: BLE001 — network/connection/timeout errors
