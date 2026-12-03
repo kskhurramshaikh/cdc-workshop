@@ -9,6 +9,31 @@ de-redact Claude's output before writing the final FMS file.
 import threading
 from dataclasses import dataclass, field
 
+# Categories whose real-world values can appear in the source documents
+# with more than one textual formatting for the exact same underlying
+# identifier — e.g. a bank account number printed as
+# "0501-195629-0450-00" in one place and as bare digits elsewhere in the
+# same document. Found live on a real ABHI Microfinance statement during
+# the 2026-12-03 Faysal Bank demo: the same account number in two
+# formats got two different pseudonyms ([ACCOUNT_NO_001] and
+# [ACCOUNT_NO_018]) within the same document — violating this class's
+# own "same real value -> same pseudonym" guarantee below. Normalizing
+# to an alnum-only dedupe key for these categories (see
+# _normalize_identifier) before the ContextMap lookup fixes that,
+# without touching FUND/BROKER's own separate casing canonicalisation,
+# which filter.py already handles before a fund/broker match ever
+# reaches here.
+_NORMALIZE_KEY_CATEGORIES = {"ACCOUNT_NO", "IBAN", "NTN", "CNIC", "PHONE"}
+
+
+def _normalize_identifier(value: str) -> str:
+    """Strip spaces/dashes/punctuation so two textual formats of the
+    same digits (dashed vs. bare) collapse onto one dedupe key.
+    Letters are kept as-is (an IBAN's bank-code letters, NTN's optional
+    "S" prefix) — only separator punctuation and whitespace are
+    dropped, never the identifying characters themselves."""
+    return "".join(ch for ch in value if ch.isalnum())
+
 
 @dataclass
 class ContextMap:
@@ -40,8 +65,20 @@ class ContextMap:
 
     def pseudonymise(self, category: str, real_value: str) -> str:
         """Return the pseudonym for real_value under category, creating a
-        new one (incrementing that category's counter) on first sight."""
-        key = f"{category}:{real_value.strip()}"
+        new one (incrementing that category's counter) on first sight.
+
+        The dedupe key normalizes identifier-shaped categories (see
+        _NORMALIZE_KEY_CATEGORIES) so formatting-only variants of the
+        same real value (dashed vs. bare digits) always resolve to the
+        same pseudonym; the literal first-seen text is still what gets
+        stored for de-redaction."""
+        stripped = real_value.strip()
+        dedupe_value = (
+            _normalize_identifier(stripped)
+            if category in _NORMALIZE_KEY_CATEGORIES
+            else stripped
+        )
+        key = f"{category}:{dedupe_value}"
         with self._lock:
             existing = self._real_to_pseudo.get(key)
             if existing is not None:
@@ -52,7 +89,7 @@ class ContextMap:
             pseudo = f"[{category}_{n:03d}]"
 
             self._real_to_pseudo[key] = pseudo
-            self._pseudo_to_real[pseudo] = real_value.strip()
+            self._pseudo_to_real[pseudo] = stripped
             return pseudo
 
     def resolve(self, pseudonym: str) -> str | None:

@@ -1,8 +1,31 @@
 """
 Thin PDF-text extraction helper. Prefers the system `pdftotext` (poppler)
 for layout-preserving extraction (what the regex patterns were tuned
-against); falls back to pypdf if poppler isn't installed on the
-workshop laptop.
+against). Falls back to pdfplumber's own layout-aware extraction if
+poppler isn't installed, and only drops to pypdf's extract_text() —
+which does NOT reconstruct column layout — as a last resort if
+pdfplumber isn't installed either.
+
+Found live during the 2026-12-03 Faysal Bank demo: `pdftotext` was not
+on PATH on the demo machine, so every call was silently falling
+through to the pypdf branch below. pypdf's extract_text() reads a
+PDF's content stream in whatever order the PDF itself stores text runs
+in — not left-to-right/top-to-bottom visual order — so for a
+multi-column bank-statement table (date | description | debit | credit
+| balance) that order frequently does NOT match the visual columns,
+and debit/credit/balance figures came back attached to the wrong
+transaction row. Confirmed across the live statement sweep: 10 of 11
+tested multi-column statements showed this; the one statement that
+didn't (NBP NITIMMF) is a single flat table with no multi-column
+layout to scramble in the first place — consistent with this being a
+reading-order artifact of the fallback extractor, not a one-off PDF
+issue.
+
+pdfplumber's `extract_text(layout=True)` reconstructs the visual
+column order from each character's actual x/y position on the page —
+the same idea as `pdftotext -layout` — and needs no system binary, so
+it closes this gap without depending on poppler being installed on
+whatever machine happens to run this server.
 """
 
 from __future__ import annotations
@@ -12,18 +35,53 @@ import subprocess
 from pathlib import Path
 
 
-def extract_text(pdf_path: Path) -> str:
-    if shutil.which("pdftotext"):
-        result = subprocess.run(
-            ["pdftotext", "-layout", str(pdf_path), "-"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            return result.stdout
+def _extract_with_pdftotext(pdf_path: Path) -> str | None:
+    if not shutil.which("pdftotext"):
+        return None
+    result = subprocess.run(
+        ["pdftotext", "-layout", str(pdf_path), "-"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode == 0 and result.stdout.strip():
+        return result.stdout
+    return None
 
-    # Fallback: pypdf (pure Python, no system dependency)
+
+def _extract_with_pdfplumber(pdf_path: Path) -> str | None:
+    try:
+        import pdfplumber
+    except ImportError:
+        return None
+    try:
+        pages_text = []
+        with pdfplumber.open(str(pdf_path)) as pdf:
+            for page in pdf.pages:
+                pages_text.append(page.extract_text(layout=True) or "")
+        text = "\n".join(pages_text)
+    except Exception:
+        return None
+    return text if text.strip() else None
+
+
+def extract_text(pdf_path: Path) -> str:
+    # 1. pdftotext -layout (poppler) — best fidelity, matches what the
+    #    regex patterns were originally tuned against.
+    text = _extract_with_pdftotext(pdf_path)
+    if text is not None:
+        return text
+
+    # 2. pdfplumber, layout-aware — pure Python, no system binary
+    #    required, preserves column order via real character positions.
+    text = _extract_with_pdfplumber(pdf_path)
+    if text is not None:
+        return text
+
+    # 3. Last resort: pypdf (pure Python, always available). Does NOT
+    #    preserve column layout — a multi-column table can come back
+    #    with debit/credit/balance figures attached to the wrong row.
+    #    Only reached if neither pdftotext nor pdfplumber is available.
     from pypdf import PdfReader
 
     reader = PdfReader(str(pdf_path))

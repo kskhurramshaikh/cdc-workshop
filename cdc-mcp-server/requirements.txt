@@ -2,6 +2,14 @@ fastmcp>=4.2
 pypdf>=6.0
 openpyxl>=3.1
 
+# Layout-aware PDF extraction fallback for machines without poppler's
+# `pdftotext` on PATH (see pdf_extract.py). pypdf alone does not
+# reconstruct column order and will scramble multi-column tables
+# (confirmed live: debit/credit/balance figures landing on the wrong
+# transaction row) — pdfplumber's layout=True mode fixes that without
+# needing a system binary.
+pdfplumber>=0.11
+
 # When RENDER_PRIVACY_FILTER_URL is set, remote_detector.py talks to
 # Sarhad (render-service/) as an MCP client over streamable HTTP — no
 # extra dependency needed, fastmcp (above) is the client too.

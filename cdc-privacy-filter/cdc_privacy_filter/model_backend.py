@@ -215,6 +215,28 @@ class OpenAIPrivacyFilterBackend:
                         end -= 1
                     if start >= end:
                         continue
+                    # Expand to the nearest word boundary on both sides.
+                    #
+                    # Found live during the 2026-12-03 Faysal Bank demo: the
+                    # model's "simple" aggregation strategy can hand back a
+                    # span that starts or ends partway through a contiguous
+                    # run of letters/digits — e.g. tagging only "PROF" out of
+                    # "PROFIT/LOSS" as PERSON, and only "LOS" out of the
+                    # following "LOSS", never either whole word. Left alone,
+                    # that produces exactly what showed up on screen: the
+                    # pseudonym glued onto half the real word, with the
+                    # other half left behind as a visible fragment (e.g.
+                    # "[PERSON_017]IT/[PERSON_018]S"). There is no
+                    # legitimate PII span in this corpus that starts or ends
+                    # mid-word — every real entity (a name, an address
+                    # line, a date) is bounded by whitespace or punctuation
+                    # — so snapping a span's edges outward to the enclosing
+                    # alnum word is always a repair here, never a false
+                    # widening into unrelated text.
+                    while start > 0 and text[start - 1].isalnum():
+                        start -= 1
+                    while end < len(text) and text[end].isalnum():
+                        end += 1
                     key = (start, end, category)
                     if key in seen:
                         continue  # same span re-detected via chunk overlap
