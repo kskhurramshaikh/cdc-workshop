@@ -12,3 +12,4 @@ cdc-mcp-server/mock_data/uc2/output/*.txt
 cdc-mcp-server/mock_data/
 venv/
 cdc-mcp-server/smoke_test.py
+cdc-mcp-server/smoke_test_uc3.py

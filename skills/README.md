@@ -38,3 +38,28 @@ facilitates the live session where participants read, discuss, and
 extend/adjust this logic against CDC's actual rules and edge cases as
 they come up — the drafts give the session a running start rather than
 a blank page.
+
+## UC3 — Brokerage Bill Reconciliation
+
+A third use case, added against real October 2026 CDC data (53
+bills across 4 funds, ~22 real brokers, reconciled against the BOAS
+"Payment to Broker Instruction" report):
+
+- `brokerage-bill-reader.md` — extract the Brokerage Amount from a
+  redacted UC3 bill across its four real layout variants (bare
+  numeric total, "Total :", "Total:", "Client Total :" with reversed
+  column order), and read `get_payment_to_broker_report()` (the BOAS
+  side — authoritative for SST/WHT/SST-withheld/Net, never
+  recomputed from a blanket formula)
+- `brokerage-reconciler.md` — match bill vs. BOAS Brokerage Amount
+  (whole-rupee tolerance), build the brokerage reconciliation file
+  via `write_brokerage_reconciliation_file()` (Payment period, Fund
+  name, Broker Name, Brokerage Amount, SST 15%, WHT 12%, SST Withheld
+  20%, Net Amount), and hand zero-difference rows to
+  `fms-upload-formatter.md` / `write_fms_payment_file()` (reused
+  unchanged) for FMS upload
+
+Same architecture as UC1/UC2 — pseudonym tokens, the same
+`ContextMap`, the same safety-net check against unresolved tokens in
+any written file. `fms-upload-formatter.md`'s existing documentation
+applies to UC3 as-is.

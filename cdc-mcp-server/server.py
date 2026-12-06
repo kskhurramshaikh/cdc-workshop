@@ -41,9 +41,12 @@ UC1_BILLS = BASE / "mock_data" / "uc1" / "bills"
 UC1_OUT = BASE / "mock_data" / "uc1" / "output"
 UC2_STATEMENTS = BASE / "mock_data" / "uc2" / "statements"
 UC2_OUT = BASE / "mock_data" / "uc2" / "output"
+UC3_BILLS = BASE / "mock_data" / "uc3" / "bills"
+UC3_OUT = BASE / "mock_data" / "uc3" / "output"
 
 UC1_OUT.mkdir(parents=True, exist_ok=True)
 UC2_OUT.mkdir(parents=True, exist_ok=True)
+UC3_OUT.mkdir(parents=True, exist_ok=True)
 
 # One ContextMap for the life of this server process: the same real value
 # (an NTN, an IBAN, a broker name) always gets the same pseudonym across
@@ -316,6 +319,7 @@ def _redact_value(value):
 _FIELD_CATEGORY = {
     "account_no": "ACCOUNT_NO",
     "iban": "IBAN",
+    "fund_acct": "ACCOUNT_NO",  # UC3 — BOAS report's "Fund Bank A/c No."
 }
 
 # Fields that are structured financial/period data, not PII, from the
@@ -331,7 +335,19 @@ _FIELD_CATEGORY = {
 # identity/contact info, not obscure the figures the reconciliation
 # logic itself needs to read — same principle read_broker_bill already
 # follows for brokerage/WHT/SST amounts in free text.
-_PASSTHROUGH_FIELDS = {"period", "expected_amount", "amount", "bill_id", "statement_id"}
+_PASSTHROUGH_FIELDS = {
+    "period", "expected_amount", "amount", "bill_id", "statement_id",
+    # UC3 — BOAS report fields: payment period/dates and every withholding
+    # figure are structured financial data, not PII, same principle as
+    # UC1's "expected_amount" above. WHT/SST-withheld rates vary by broker
+    # tax-registration status (see get_payment_to_broker_report()'s own
+    # docstring), so these numbers are read verbatim from BOAS, never
+    # recomputed — they must reach the caller exactly as BOAS reported
+    # them, untouched by the redaction pipeline.
+    "payment_period", "period_from", "period_to", "actual_payment_date",
+    "brokerage_amount", "sst_amount", "wht_amount", "sst_withheld_amount",
+    "net_brokerage", "total_payment",
+}
 
 
 def _redact_record(record: dict) -> dict:
@@ -540,6 +556,214 @@ def write_fms_reconciliation_file(
     }
 
 
+# ---------------------------------------------------------------------
+# UC3 — Brokerage Bill Reconciliation
+#
+# CDC's confirmed 5-step manual process:
+#   1. (external/manual) Create a Payment to Broker instruction in BOAS
+#      to check the accruals -> get_payment_to_broker_report() consumes
+#      that instruction's own report as the authoritative source.
+#   2. Reconcile each broker bill's Brokerage Amount against the BOAS
+#      report's Brokerage Amount for the same (fund, broker).
+#   3. Write the brokerage reconciliation file (Payment period, Fund
+#      name, Broker Name, Brokerage Amount, SST on Brokerage 15%,
+#      WHT @12%, SST withheld @20%, Net Amount) ->
+#      write_brokerage_reconciliation_file().
+#   4. For zero-difference rows, build the FMS uploader .txt -> reuses
+#      UC1's write_fms_payment_file() unchanged; the format
+#      (Date,Description,Dr/Cr,0,Amount) is identical.
+#   5. (external/manual) Upload the .txt into FMS for execution.
+#
+# WHT/SST-withheld are NOT recomputed from the standard 12%/20% rates —
+# they vary by each broker's own sales-tax-withholding/active-taxpayer
+# status (confirmed against the real Oct 2026 BOAS report: most brokers
+# are withheld at 20% of SST, two at 100%) — so step 3's reconciliation
+# file always carries BOAS's own figures through untouched. See
+# skills/brokerage-reconciler.md for the full reconciliation logic,
+# including the rate-check that flags any broker whose actual
+# withholding deviates from the 15/12/20% norm.
+# ---------------------------------------------------------------------
+
+_brokerage_bill_text_cache = _CoalescingCache()
+
+
+@mcp.tool()
+def list_brokerage_bills() -> list[dict]:
+    """List available brokerage bill PDFs (UC3) with their key metadata,
+    redacted. Returns bill_id, fund, period for each — broker name comes
+    back as a pseudonym token (resolve via read_brokerage_bill)."""
+    # SWAP FOR PRODUCTION: replace with a directory listing / API call
+    # against CDC's real incoming-brokerage-bills folder.
+    def _redact_rows(index):
+        return [
+            {
+                "bill_id": r["bill_id"],
+                "broker_name": _redact(r["broker_name"]),
+                "fund": _redact(r["fund"]),
+                "period": r["period"],
+            }
+            for r in index
+        ]
+
+    path = BASE / "mock_data" / "uc3" / "bills_index.json"
+    return _redact_json_records_cached("list_brokerage_bills", path, _redact_rows)
+
+
+@mcp.tool()
+def read_brokerage_bill(bill_id: str) -> str:
+    """Return the redacted text of one brokerage bill PDF (UC3).
+    Brokerage/SST/WHT figures are left intact; only PII and broker/fund
+    names are pseudonymised. Layouts vary widely across the ~22 real
+    brokers in this corpus (trade-by-trade tables ending in a bare
+    numeric total row, "Client Total :" rows, "Total :" rows, "Total:"
+    rows) — see skills/brokerage-bill-reader.md for how to find the
+    Brokerage Amount on each. A few bills in this corpus are scanned
+    images with no text layer; if extraction comes back implausibly
+    short this returns an explicit error instead of silently passing
+    through near-empty text (see production-readiness-checklist.md,
+    item 3 — "scanned/image-only PDF detection")."""
+    # SWAP FOR PRODUCTION: fetch the real PDF bytes from CDC's document
+    # store / incoming-mail pipeline instead of the local mock_data
+    # directory.
+    index = json.loads((BASE / "mock_data" / "uc3" / "bills_index.json").read_text())
+    rec = next((r for r in index if r["bill_id"] == bill_id), None)
+    if rec is None:
+        return f"ERROR: no such bill_id '{bill_id}'"
+
+    pdf_path = UC3_BILLS / rec["file"]
+    text = _extract_and_redact_cached(_brokerage_bill_text_cache, bill_id, pdf_path)
+    if len(text.strip()) < 40:
+        return (
+            f"ERROR: extracted text implausibly short for bill '{bill_id}' "
+            f"({len(text.strip())} chars) — likely a scanned/image-only PDF "
+            "with no text layer. Do not trust any figure 'extracted' from "
+            "this response; this bill needs OCR before it can be read."
+        )
+    return text
+
+
+@mcp.tool()
+def get_payment_to_broker_report() -> list[dict]:
+    """Return the BOAS "Payment to Broker Instruction" report: the
+    authoritative accrual + withholding source for UC3's reconciliation.
+    Broker and fund names come back pseudonymised; the fund bank account
+    number comes back pseudonymised too; amounts, dates and the payment
+    period are plain (structured financial data, not PII — same
+    principle as UC1's get_liability_export()). Includes WHT Amount,
+    SST Withheld, and Net Brokerage exactly as BOAS computed them —
+    never recomputed here, since the withholding rate depends on each
+    broker's own tax-registration status (confirmed against the real
+    report: most brokers are withheld at 20% of SST, a couple at 100%).
+
+    NOTE: parsed from CDC's real BOAS "Payment to Broker Instruction
+    (Save) Report" PDF for October 2026 (ITMinds Limited back office,
+    from=01/10/2026 to=31/10/2026, 53 broker/fund rows across 4 Lucky
+    Islamic funds). Swap this tool body for a live BOAS export/API once
+    CDC confirms one — tool name/signature won't change.
+    """
+    # SWAP FOR PRODUCTION: pull from BOAS's own export/API instead of a
+    # one-time parse of a sample PDF.
+    path = BASE / "mock_data" / "uc3" / "payment_to_broker_report.json"
+    return _redact_json_records_cached(
+        "get_payment_to_broker_report", path, lambda rows: [_redact_record(r) for r in rows]
+    )
+
+
+_RECON_COLUMNS = [
+    ("payment_period", "Payment Period"),
+    ("fund_name", "Fund Name"),
+    ("broker_name", "Broker Name"),
+    ("brokerage_amount", "Brokerage Amount"),
+    ("sst_amount", "SST on Brokerage 15%"),
+    ("wht_amount", "WHT @12%"),
+    ("sst_withheld_amount", "SST Withheld @20%"),
+    ("net_amount", "Net Amount"),
+    ("bill_amount", "Bill Brokerage Amount"),
+    ("boas_amount", "BOAS Brokerage Amount"),
+    ("difference", "Difference"),
+    ("match", "Match (Zero Difference)"),
+]
+
+
+def _build_recon_row(entry: dict, row_index: int) -> list[str]:
+    """De-redact every text field of one reconciliation-file row and
+    return it as a list of plain strings, ready for csv.writer. Same
+    unresolved-pseudonym-token safety net as _build_fms_line."""
+    match = entry.get("match")
+    match_str = "Y" if match is True else "N" if match is False else _deredact_field(match) if match is not None else ""
+
+    row = []
+    for key, _label in _RECON_COLUMNS:
+        if key == "match":
+            row.append(match_str)
+            continue
+        value = entry.get(key, "")
+        row.append(_deredact_field(value) if value is not None else "")
+
+    leftover = [c for c in row if _PSEUDO_TOKEN_RE.findall(c)]
+    if leftover:
+        raise ValueError(
+            f"row {row_index}: unresolved pseudonym token(s) in {leftover} — "
+            "no real value for these in this server's context map; "
+            "refusing to write any part of this file."
+        )
+    return row
+
+
+@mcp.tool()
+def write_brokerage_reconciliation_file(
+    entries: list[dict], filename: str | None = None
+) -> dict:
+    """Write the UC3 brokerage reconciliation file (step 3 of the manual
+    process): one row per broker/fund with Payment Period, Fund Name,
+    Broker Name, Brokerage Amount, SST on Brokerage 15%, WHT @12%, SST
+    Withheld @20%, Net Amount, plus the bill-side amount, the BOAS-side
+    amount, their signed difference, and a match flag — so CDC staff can
+    see at a glance which rows are ready for write_fms_payment_file()
+    (step 4) and which need a human look first.
+
+    Each entry must have: payment_period, fund_name, broker_name,
+    brokerage_amount, sst_amount, wht_amount, sst_withheld_amount,
+    net_amount, bill_amount, boas_amount, difference, match (bool).
+    Every text field may contain pseudonym tokens and is de-redacted
+    automatically; the whole write is refused — nothing is written — if
+    any field still contains an unresolved pseudonym token afterwards.
+
+    Writes a comma-separated .csv (Excel opens this directly) rather
+    than FMS's .txt format, because this file is never itself uploaded
+    to FMS — only the zero-difference subset you then pass to
+    write_fms_payment_file() is. Uses csv.writer (proper quoting) rather
+    than the manual comma-join write_fms_payment_file() uses, since a
+    de-redacted real fund/broker name could in principle contain a
+    comma and this format isn't a fixed legacy spec like FMS's.
+    """
+    import csv
+    import io
+
+    try:
+        rows = [_build_recon_row(e, i) for i, e in enumerate(entries)]
+    except ValueError as exc:
+        return {"error": str(exc), "written_to": None, "row_count": 0}
+
+    if filename is None:
+        filename = f"uc3_brokerage_reconciliation_{datetime.now():%Y%m%d_%H%M%S}.csv"
+    out_path = UC3_OUT / filename
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([label for _, label in _RECON_COLUMNS])
+    writer.writerows(rows)
+    out_path.write_text(buf.getvalue())
+
+    preview_redacted = [[_redact(cell) for cell in row] for row in rows[:5]]
+
+    return {
+        "written_to": str(out_path),
+        "row_count": len(rows),
+        "preview_redacted": preview_redacted,
+    }
+
+
 # Documents above this size get their extract+redact work done proactively
 # at server startup instead of lazily on first request. Same ballpark as
 # the "ZTBL" statement (664KB) that was more than 2x any other UC2
@@ -584,6 +808,17 @@ def _prewarm_large_documents() -> None:
                     file=sys.stderr,
                 )
                 _extract_and_redact_cached(_statement_text_cache, rec["statement_id"], pdf_path)
+
+        bills_index_uc3 = json.loads((BASE / "mock_data" / "uc3" / "bills_index.json").read_text())
+        for rec in bills_index_uc3:
+            pdf_path = UC3_BILLS / rec["file"]
+            if pdf_path.exists() and pdf_path.stat().st_size > _PREWARM_SIZE_THRESHOLD:
+                print(
+                    f"[cdc-mcp-server] pre-warming brokerage bill cache: {rec['bill_id']} "
+                    f"({pdf_path.stat().st_size} bytes)",
+                    file=sys.stderr,
+                )
+                _extract_and_redact_cached(_brokerage_bill_text_cache, rec["bill_id"], pdf_path)
 
         print("[cdc-mcp-server] pre-warm complete.", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001 - pre-warm is best-effort, never fatal

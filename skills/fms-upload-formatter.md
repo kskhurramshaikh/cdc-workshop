@@ -1,15 +1,16 @@
 ---
 name: fms-upload-formatter
-description: Format reconciled UC1 (broker-bill-reconciler.md) or UC2 (bank-reconciler.md) entries into the confirmed FMS .txt format and write the upload file via write_fms_payment_file() / write_fms_reconciliation_file(). Final step for both use cases.
+description: Format reconciled UC1 (broker-bill-reconciler.md), UC2 (bank-reconciler.md) or UC3 (brokerage-reconciler.md) entries into the confirmed FMS .txt format and write the upload file via write_fms_payment_file() / write_fms_reconciliation_file(). Final step for all three use cases.
 ---
 
 # FMS Upload Formatter
 
 ## When to use this
 
-Last step for both use cases, once you have a list of `OK` (or
-otherwise ready-to-upload) entries from either
-`broker-bill-reconciler.md` (UC1) or `bank-reconciler.md` (UC2).
+Last step for all three use cases, once you have a list of `OK` (or
+otherwise ready-to-upload) entries from `broker-bill-reconciler.md`
+(UC1), `bank-reconciler.md` (UC2), or `brokerage-reconciler.md` (UC3 —
+its zero-difference rows only).
 
 ## The format (confirmed by CDC)
 
@@ -38,7 +39,8 @@ Five comma-separated fields, one transaction per line, e.g.:
 ## Calling the tool
 
 Use `write_fms_payment_file()` for UC1 entries, `write_fms_reconciliation_file()`
-for UC2 entries. Both take the same `entries` shape:
+for UC2 entries, and `write_fms_payment_file()` again (unchanged) for
+UC3's zero-difference rows. All take the same `entries` shape:
 
 ```json
 {
@@ -69,6 +71,8 @@ this workshop's skills:
 - **UC2 (bank reconciliation)**: mirror the statement's own column —
   Credit (money in) → `+`, Debit (money out) → `-` (see
   `bank-reconciler.md`).
+- **UC3 (brokerage reconciliation)**: same direction as UC1 — CDC is
+  paying the broker out → `-`.
 
 Treat both as working assumptions, not confirmed rules — flag them for
 CDC to confirm once GL Close behaviour is demonstrated live, per
@@ -103,6 +107,9 @@ the file; you genuinely don't, and shouldn't try to reconstruct it.
 - `bank-reconciler.md` nets out paired reversals to zero — don't
   re-include a reversal's original transaction if its pair has already
   been netted, or you'll double-count.
+- `brokerage-reconciler.md` only hands you `match == true` rows by
+  design — a non-zero-difference row stays in the reconciliation file
+  for manual follow-up, never in the FMS upload.
 - If you're formatting a large batch, write them in one
   `write_fms_*` call with the full `entries` list rather than one call
   per row — the server writes one file either way, and one call keeps

@@ -226,6 +226,13 @@ KNOWN_FUND_NAMES = [
     "NITKPIPF",
     "NITIF", "NITSIF", "NITAAF", "NITIMMF",
     "AWTIIF",
+    # UC3 — Lucky Islamic fund family (brokerage bill reconciliation,
+    # Oct 2026 real sample set). Short fund codes included too since
+    # they're used as-is in internal reconciliation metadata.
+    "Lucky Islamic Dividend Yield Fund", "LIDYF",
+    "Lucky Islamic Energy Fund", "LIEF",
+    "Lucky Islamic Pension Fund - Equity Sub Fund", "LIPF-ESF",
+    "Lucky Islamic Stock Fund", "LISF",
 ]
 
 # Broker / AMC names seen across the 30 sample bills and 20 bank
@@ -251,6 +258,23 @@ KNOWN_BROKER_NAMES = [
     "Pak Qatar Asset Management Company",
     "MCB Investment Management Limited",
     "Bank of Punjab Asset Management",
+    # UC3 — brokers seen across the real Oct 2026 brokerage-bill corpus
+    # (4 funds x ~13-23 brokers each, 53 bill/BOAS rows total) that
+    # aren't already covered by the UC1 list above.
+    "Chase Securities Pakistan",
+    "JS Global Capital",
+    "Ktrade Securities",
+    "AKD Securities",
+    "Arif Habib Limited",
+    "Foundation Securities",
+    "Intermarket Securities",
+    "EFG Hermes",  # Intermarket's former name, still printed on some bills
+    "Sherman Securities",
+    "Spectrum Securities",
+    "Darson Securities",
+    "Insight Securities",
+    "Rafi Securities",
+    "Sakarwala Capital Securities",
 ]
 
 # Ordered list of (category, pattern) for the deterministic scan.
