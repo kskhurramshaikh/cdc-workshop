@@ -62,6 +62,7 @@ and is reset at the start of each one.
 
 from __future__ import annotations
 
+import re
 import sys
 from typing import NamedTuple, Protocol
 
@@ -110,6 +111,26 @@ _LABEL_TO_CATEGORY = {
     "secret": "SECRET",
     "account_number": "ACCOUNT_NO",
 }
+
+
+_DIGITS_COMMAS_RE = re.compile(r"[\d,]+")
+
+
+def _looks_like_amount(text: str, start: int, end: int) -> bool:
+    """True when text[start:end] is a money amount or a fragment of one
+    (see the DATE guard in OpenAIPrivacyFilterBackend.detect)."""
+    span = text[start:end]
+    if not _DIGITS_COMMAS_RE.fullmatch(span):
+        return False
+    if "," in span:
+        return True
+    after = text[end:end + 2]
+    before = text[max(0, start - 2):start]
+    if len(after) == 2 and after[0] in ".," and after[1].isdigit():
+        return True
+    if len(before) == 2 and before[1] in ".," and before[0].isdigit():
+        return True
+    return False
 
 
 class OpenAIPrivacyFilterBackend:
@@ -283,6 +304,17 @@ class OpenAIPrivacyFilterBackend:
                         start -= 1
                     while end < len(text) and text[end].isalnum():
                         end += 1
+                    # Found by the 2026-12-11 UC1/UC2 recall measurement:
+                    # the model tagged part of a money amount in a broker
+                    # bill's brokerage column as a DATE, leaving
+                    # "[DATE_047].08" in place of the amount — which
+                    # corrupts the figures reconciliation depends on. A
+                    # DATE span made only of digits and commas that either
+                    # contains a thousands comma or sits against a
+                    # decimal/thousands separator followed by a digit is a
+                    # monetary amount (or a fragment of one), never a date.
+                    if category == "DATE" and _looks_like_amount(text, start, end):
+                        continue
                     key = (start, end, category)
                     if key in seen:
                         continue  # same span re-detected via chunk overlap

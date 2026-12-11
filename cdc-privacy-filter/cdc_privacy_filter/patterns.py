@@ -112,14 +112,34 @@ _MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?"
 MONTH_DATE_RE = re.compile(
     rf"\b{_MONTH}\s+\d{{1,2}},?\s+\d{{4}}\b"       # September 1, 2025
     rf"|\b\d{{1,2}}\s+{_MONTH},?\s+\d{{4}}\b"      # 01 OCT 2026 / 5 October 2026
-    rf"|\b\d{{1,2}}-{_MONTH}-\d{{2,4}}\b",         # 23-SEP-26 (ZTBL's own
+    rf"|\b\d{{1,2}}/{_MONTH}/\d{{2,4}}\b"          # 30/JUN/26 (ABHI
+    # Microfinance's transaction-date column — found by the 2026-12-11
+    # UC1/UC2 recall measurement: every transaction row leaked its date).
+    rf"|\b\d{{1,2}}\s+{_MONTH}\s+\d{{2}}\b"          # 02 JUL 26 (U Micro
+    # Finance's book/value-date columns, 2-digit year — same measurement;
+    # the space-separated alternative above only accepted a 4-digit year).
+    rf"|\b\d{{1,2}}-{_MONTH}-\s*\d{{2,4}}\b",      # 23-SEP-26 (ZTBL's own
     # hyphenated, abbreviated-month, 2-digit-year statement format —
     # found via the live UC2 statement sweep leaking plaintext in
     # "Opening/Closing Balance as on : 23-SEP-26" since neither the
     # purely-numeric DATE_RE (no month names) nor the space-separated
     # word-format alternatives above (no hyphens) covered it.
+    # \s* before the year: a broker bill's PDF text wraps "01-OCT-" and
+    # "2025" onto separate lines (2026-12-11 measurement); the year leaked.
     re.IGNORECASE,
 )
+
+# Compact YYYYMMDD dates inside a slash-joined reference, e.g. the
+# broker-bill "Ref: 20250801/20250831-CM0471" (period start/end dates).
+# Found by the 2026-12-11 UC1/UC2 recall measurement: these leaked in
+# every VisionMax-template bill. Deliberately anchored to an adjacent "/"
+# rather than matching any bare 8-digit run: UC2 cheque and reference
+# numbers are also bare 8-digit runs (see PHONE_LABELED_RE's comment)
+# and must stay intact for reconciliation. The month/day groups only
+# accept valid values, so a random 8-digit number next to a "/" is
+# still unlikely to be claimed.
+_YMD = r"(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])"
+COMPACT_REF_DATE_RE = re.compile(rf"(?<![\d/]){_YMD}(?=/)|(?<=/){_YMD}(?!\d)")
 
 # Local mobile / landline numbers, e.g. 0300-1234567, 03001234567, 021-32413822
 PHONE_RE = re.compile(r"\b0\d{2,4}-?\d{6,9}\b")
@@ -307,6 +327,7 @@ STRUCTURED_PATTERNS = [
     ("NTN", NTN_STRUCTURED_RE),
     ("DATE", DATE_RE),
     ("DATE", MONTH_DATE_RE),
+    ("DATE", COMPACT_REF_DATE_RE),
     ("PHONE", PHONE_LABELED_RE),
     ("ACCOUNT_NO", ACCOUNT_NO_RE),
     # NTN's bare fallback (\d{7}-\d / bare \d{7}) runs last among the
