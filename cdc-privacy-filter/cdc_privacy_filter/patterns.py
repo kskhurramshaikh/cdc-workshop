@@ -29,12 +29,18 @@ IBAN_RE = re.compile(r"\bPK\d{2}[A-Z]{4}\d{16}\b")
 #   17-00-9805-173-46 (SNTN composite format used by Habib Metro-style bills)
 #   3536119          (bare 7-digit, no check digit shown)
 #   1700853101682    (13-digit variant, individual/CNIC-linked NTN)
-NTN_RE = re.compile(
+# Split for ordering, not meaning: both still feed the "NTN" category and
+# share one pseudonym counter (see STRUCTURED_PATTERNS below for why they
+# run at different points in the scan).
+NTN_STRUCTURED_RE = re.compile(
     r"\bS?\d{2}-\d{2}-\d{4}-\d{3}-\d{2}\b"      # 17-00-9805-173-46
-    r"|\bS?\d{7}-\d\b"                           # 1234567-8 / S0860170-4
     r"|\bS?\d{13}\b"                             # 1700853101682
+)
+NTN_BARE_RE = re.compile(
+    r"\bS?\d{7}-\d\b"                           # 1234567-8 / S0860170-4
     r"|\bS?\d{7}\b"                              # 3536119 (bare, lowest priority)
 )
+NTN_RE = re.compile(NTN_STRUCTURED_RE.pattern + "|" + NTN_BARE_RE.pattern)
 
 # CNIC: 13 digits, with or without the standard 5-7-1 dash grouping.
 # Dashed form not seen in the current sample set but kept for production
@@ -106,14 +112,34 @@ _MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?"
 MONTH_DATE_RE = re.compile(
     rf"\b{_MONTH}\s+\d{{1,2}},?\s+\d{{4}}\b"       # September 1, 2025
     rf"|\b\d{{1,2}}\s+{_MONTH},?\s+\d{{4}}\b"      # 01 OCT 2026 / 5 October 2026
-    rf"|\b\d{{1,2}}-{_MONTH}-\d{{2,4}}\b",         # 23-SEP-26 (ZTBL's own
+    rf"|\b\d{{1,2}}/{_MONTH}/\d{{2,4}}\b"          # 30/JUN/26 (ABHI
+    # Microfinance's transaction-date column — found by the 2026-12-11
+    # UC1/UC2 recall measurement: every transaction row leaked its date).
+    rf"|\b\d{{1,2}}\s+{_MONTH}\s+\d{{2}}\b"          # 02 JUL 26 (U Micro
+    # Finance's book/value-date columns, 2-digit year — same measurement;
+    # the space-separated alternative above only accepted a 4-digit year).
+    rf"|\b\d{{1,2}}-{_MONTH}-\s*\d{{2,4}}\b",      # 23-SEP-26 (ZTBL's own
     # hyphenated, abbreviated-month, 2-digit-year statement format —
     # found via the live UC2 statement sweep leaking plaintext in
     # "Opening/Closing Balance as on : 23-SEP-26" since neither the
     # purely-numeric DATE_RE (no month names) nor the space-separated
     # word-format alternatives above (no hyphens) covered it.
+    # \s* before the year: a broker bill's PDF text wraps "01-OCT-" and
+    # "2025" onto separate lines (2026-12-11 measurement); the year leaked.
     re.IGNORECASE,
 )
+
+# Compact YYYYMMDD dates inside a slash-joined reference, e.g. the
+# broker-bill "Ref: 20250801/20250831-CM0471" (period start/end dates).
+# Found by the 2026-12-11 UC1/UC2 recall measurement: these leaked in
+# every VisionMax-template bill. Deliberately anchored to an adjacent "/"
+# rather than matching any bare 8-digit run: UC2 cheque and reference
+# numbers are also bare 8-digit runs (see PHONE_LABELED_RE's comment)
+# and must stay intact for reconciliation. The month/day groups only
+# accept valid values, so a random 8-digit number next to a "/" is
+# still unlikely to be claimed.
+_YMD = r"(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])"
+COMPACT_REF_DATE_RE = re.compile(rf"(?<![\d/]){_YMD}(?=/)|(?<=/){_YMD}(?!\d)")
 
 # Local mobile / landline numbers, e.g. 0300-1234567, 03001234567, 021-32413822
 PHONE_RE = re.compile(r"\b0\d{2,4}-?\d{6,9}\b")
@@ -295,12 +321,35 @@ KNOWN_BROKER_NAMES = [
 # mislabeling failure mode DATE_RE was added to prevent above.
 STRUCTURED_PATTERNS = [
     ("IBAN", IBAN_RE),
-    ("NTN", NTN_RE),
+    # CNIC before NTN: CNIC's dashed 5-7-1 form (e.g. 42101-1234567-1) is
+    # more specific than NTN's bare 7-1 form (e.g. 1234567-8), and NTN's
+    # pattern matches as a substring of a dashed CNIC (the CNIC's last
+    # 7-1 digit group alone looks like a valid NTN). Scanning NTN first
+    # let it claim that inner span, leaving the CNIC's leading 5 digits
+    # behind as unredacted plaintext — a real leak, not just a
+    # mislabel. CNIC first claims the whole number so NTN never sees it.
     ("CNIC", CNIC_RE),
+    # NTN's composite SNTN form (17-00-9805-173-46) runs here, before
+    # DATE: DATE_RE's DD-MM-YYYY shape can false-positive-match the
+    # composite's own leading "17-00-9805" as a date, so the longer,
+    # more specific composite form must claim its full span first.
+    ("NTN", NTN_STRUCTURED_RE),
     ("DATE", DATE_RE),
     ("DATE", MONTH_DATE_RE),
+    ("DATE", COMPACT_REF_DATE_RE),
     ("PHONE", PHONE_LABELED_RE),
     ("ACCOUNT_NO", ACCOUNT_NO_RE),
+    # NTN's bare fallback (\d{7}-\d / bare \d{7}) runs last among the
+    # digit-shaped structured patterns — it's the most promiscuous
+    # pattern here and matches as a substring inside a longer labeled
+    # account number (e.g. "Account No: 0112-3456789-01", where the
+    # 7-1 form matches "3456789-0" inside it) just as readily as inside
+    # a real standalone NTN. Scanning it before ACCOUNT_NO_RE let it
+    # claim that inner fragment first, leaving the account number's
+    # leading/trailing digits as unredacted plaintext around the hole.
+    # Running it last means every more specific/labeled category claims
+    # its own span first, and this only catches what nothing else has.
+    ("NTN", NTN_BARE_RE),
     ("EMAIL", EMAIL_RE),
     ("URL", URL_RE),
     ("PHONE", PHONE_RE),
@@ -506,6 +555,9 @@ def find_contextual_person_spans(text: str) -> list[tuple[int, int, str]]:
     results: list[tuple[int, int, str]] = []
     for anchor in CONTEXT_ANCHOR_RE.finditer(text):
         tail = text[anchor.end():anchor.end() + 80]  # room for a 5-word name
+        newline = tail.find("\n")
+        if newline != -1:
+            tail = tail[:newline]
         m = _NAME_CANDIDATE_RE.match(tail)
         if not m:
             continue

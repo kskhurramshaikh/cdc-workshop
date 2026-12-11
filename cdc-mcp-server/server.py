@@ -34,7 +34,19 @@ from cdc_privacy_filter import (  # noqa: E402
     default_model_backend,
 )
 
-from pdf_extract import extract_text  # noqa: E402
+from pdf_extract import extract_text as _extract_pdf_text  # noqa: E402
+from xlsx_extract import extract_text as _extract_xlsx_text  # noqa: E402
+from prompt_injection_guard import flagged_injection_lines, wrap_untrusted  # noqa: E402
+
+
+def extract_text(doc_path: Path) -> str:
+    """Dispatch to the right extractor by file extension. Both return
+    plain text; everything downstream (Layer 1 + Layer 2 redaction) is
+    identical regardless of source format."""
+    if doc_path.suffix.lower() == ".xlsx":
+        return _extract_xlsx_text(doc_path)
+    return _extract_pdf_text(doc_path)
+
 
 BASE = Path(__file__).resolve().parent
 UC1_BILLS = BASE / "mock_data" / "uc1" / "bills"
@@ -83,16 +95,60 @@ if _RENDER_URL:
 # process to also load the ~2.8GB model locally — that would double the
 # memory/download cost for no benefit, since _redact() below never calls
 # the local model backend in that case.
+_layer1_explicitly_disabled = os.environ.get("CDC_DISABLE_PII_MODEL") == "1"
 if _RENDER_URL:
     _model_backend = NoOpModelBackend()
     print(f"[cdc-mcp-server] Privacy filter hosted on Render: {_RENDER_URL} — local model not loaded.", file=sys.stderr)
-elif os.environ.get("CDC_DISABLE_PII_MODEL") == "1":
+elif _layer1_explicitly_disabled:
     _model_backend = NoOpModelBackend()
     print("[cdc-mcp-server] CDC_DISABLE_PII_MODEL=1 — Layer 1 (model) skipped, regex-only.", file=sys.stderr)
 else:
     _model_backend = default_model_backend()
 
+# Fail-closed guard against a *silent* Layer 1 downgrade: default_model_
+# backend() swallows a model-load failure and returns NoOpModelBackend so
+# the server still starts — appropriate for a dev machine, not for a
+# process whose whole purpose is running Layer 1. If nobody asked for
+# regex-only (CDC_DISABLE_PII_MODEL=1) and Layer 1 isn't hosted on Render
+# either, ending up with NoOpModelBackend means the model failed to load
+# and nothing downstream would otherwise know — redaction would quietly
+# run on Layer 2 (regex) alone from then on. _redact() below refuses to
+# serve documents in that state instead of proceeding as if nothing
+# changed; see LowConfidenceDetectionError.
+_layer1_degraded = (
+    not _RENDER_URL
+    and not _layer1_explicitly_disabled
+    and isinstance(_model_backend, NoOpModelBackend)
+)
+if _layer1_degraded:
+    print(
+        "[cdc-mcp-server] WARNING: Layer 1 (local PII model) failed to load and "
+        "was not explicitly disabled — document-processing tools will refuse "
+        "requests (fail closed) until this is fixed or CDC_DISABLE_PII_MODEL=1 "
+        "is set to intentionally run regex-only.",
+        file=sys.stderr,
+    )
+
 _privacy_filter = PrivacyFilter(context_map=_context_map, model_backend=_model_backend)
+
+# How many low-confidence ("uncertain" — see model_backend.py) PII spans
+# a single document may contain before it's withheld for manual review
+# instead of being auto-processed. Redaction still treats every uncertain
+# span as PII (conservative, fail-closed at the span level); this is the
+# second, document-level control: too many low-confidence calls in one
+# document is itself a signal the document doesn't look like the rest of
+# the corpus, and that's worth a human looking at it rather than silently
+# shipping a best-effort result.
+_UNCERTAIN_SPAN_LIMIT = int(os.environ.get("CDC_UNCERTAIN_SPAN_LIMIT", "5"))
+
+
+class LowConfidenceDetectionError(Exception):
+    """Raised by _redact() when PII detection for this text could not
+    be trusted enough to proceed: either Layer 1 is degraded (see
+    _layer1_degraded above) or this document tripped the uncertain-
+    span limit. Callers catch this and return a quarantine message
+    instead of the document text — fail closed, not open."""
+
 
 mcp = FastMCP("cdc-workshop")
 
@@ -235,7 +291,32 @@ def _redact(text: str) -> str:
             # than configured.
             print(f"[cdc-mcp-server] Render detection failed: {exc}", file=sys.stderr)
             raise
-    return _privacy_filter.redact(text)
+
+    # Same fail-closed principle, for the local Layer 1 model: if it was
+    # supposed to be active and isn't, don't quietly redact on Layer 2
+    # (regex) alone — refuse, rather than silently lowering the coverage
+    # of every redaction this process performs from here on.
+    if _layer1_degraded:
+        raise LowConfidenceDetectionError(
+            "Layer 1 (local PII model) is not loaded and was not explicitly "
+            "disabled (CDC_DISABLE_PII_MODEL=1) — refusing to redact on Layer 2 "
+            "(regex) alone without an explicit operator opt-in. Fix the Layer 1 "
+            "model load, or set CDC_DISABLE_PII_MODEL=1 to run regex-only "
+            "intentionally."
+        )
+
+    result = _privacy_filter.redact(text)
+
+    uncertain = getattr(_model_backend, "last_uncertain_count", 0)
+    if uncertain > _UNCERTAIN_SPAN_LIMIT:
+        raise LowConfidenceDetectionError(
+            f"{uncertain} PII span(s) in this document were only detected at "
+            "low confidence. They were redacted conservatively, but this "
+            f"exceeds the {_UNCERTAIN_SPAN_LIMIT}-span threshold for "
+            "auto-processing — withholding this document for manual review "
+            "rather than returning a best-effort result."
+        )
+    return result
 
 
 def _deredact(text: str) -> str:
@@ -257,6 +338,26 @@ def _extract_and_redact_cached(
         (stat.st_mtime, stat.st_size),
         lambda: _redact(extract_text(pdf_path)),
     )
+
+
+def _finalize_document_text(text: str) -> str:
+    """Last step before a document's redacted text is returned as an
+    MCP tool result: scan for known prompt-injection phrasings (logged
+    if found — see prompt_injection_guard.py) and delimit the text as
+    untrusted document content. Applied uniformly to every document
+    this server hands back, regardless of whether anything was
+    flagged — the delimiter is cheap insurance, not a reaction to a
+    detected attempt."""
+    hits = flagged_injection_lines(text)
+    if hits:
+        print(
+            f"[cdc-mcp-server] prompt-injection phrasing flagged in document "
+            f"text ({len(hits)} line(s)); document still returned, delimited "
+            "as untrusted content. First match: "
+            f"{hits[0][:160]!r}",
+            file=sys.stderr,
+        )
+    return wrap_untrusted(text)
 
 
 # Pseudonym tokens look like [CATEGORY_NNN] (see ContextMap.pseudonymise).
@@ -406,7 +507,11 @@ def read_broker_bill(bill_id: str) -> str:
         return f"ERROR: no such bill_id '{bill_id}'"
 
     pdf_path = UC1_BILLS / rec["file"]
-    return _extract_and_redact_cached(_bill_text_cache, bill_id, pdf_path)
+    try:
+        text = _extract_and_redact_cached(_bill_text_cache, bill_id, pdf_path)
+    except LowConfidenceDetectionError as exc:
+        return f"QUARANTINED: {exc}"
+    return _finalize_document_text(text)
 
 
 @mcp.tool()
@@ -486,7 +591,11 @@ def read_bank_statement(statement_id: str) -> str:
         return f"ERROR: no such statement_id '{statement_id}'"
 
     pdf_path = UC2_STATEMENTS / rec["file"]
-    return _extract_and_redact_cached(_statement_text_cache, statement_id, pdf_path)
+    try:
+        text = _extract_and_redact_cached(_statement_text_cache, statement_id, pdf_path)
+    except LowConfidenceDetectionError as exc:
+        return f"QUARANTINED: {exc}"
+    return _finalize_document_text(text)
 
 
 @mcp.tool()
@@ -631,7 +740,10 @@ def read_brokerage_bill(bill_id: str) -> str:
         return f"ERROR: no such bill_id '{bill_id}'"
 
     pdf_path = UC3_BILLS / rec["file"]
-    text = _extract_and_redact_cached(_brokerage_bill_text_cache, bill_id, pdf_path)
+    try:
+        text = _extract_and_redact_cached(_brokerage_bill_text_cache, bill_id, pdf_path)
+    except LowConfidenceDetectionError as exc:
+        return f"QUARANTINED: {exc}"
     if len(text.strip()) < 40:
         return (
             f"ERROR: extracted text implausibly short for bill '{bill_id}' "
@@ -639,7 +751,7 @@ def read_brokerage_bill(bill_id: str) -> str:
             "with no text layer. Do not trust any figure 'extracted' from "
             "this response; this bill needs OCR before it can be read."
         )
-    return text
+    return _finalize_document_text(text)
 
 
 @mcp.tool()
@@ -796,7 +908,10 @@ def _prewarm_large_documents() -> None:
                     f"({pdf_path.stat().st_size} bytes)",
                     file=sys.stderr,
                 )
-                _extract_and_redact_cached(_bill_text_cache, rec["bill_id"], pdf_path)
+                try:
+                    _extract_and_redact_cached(_bill_text_cache, rec["bill_id"], pdf_path)
+                except LowConfidenceDetectionError as exc:
+                    print(f"[cdc-mcp-server] pre-warm: {rec['bill_id']} quarantined: {exc}", file=sys.stderr)
 
         statements_index = json.loads((BASE / "mock_data" / "uc2" / "statements_index.json").read_text())
         for rec in statements_index:
@@ -807,7 +922,24 @@ def _prewarm_large_documents() -> None:
                     f"({pdf_path.stat().st_size} bytes)",
                     file=sys.stderr,
                 )
-                _extract_and_redact_cached(_statement_text_cache, rec["statement_id"], pdf_path)
+                try:
+                    _extract_and_redact_cached(_statement_text_cache, rec["statement_id"], pdf_path)
+                except LowConfidenceDetectionError as exc:
+                    print(f"[cdc-mcp-server] pre-warm: {rec['statement_id']} quarantined: {exc}", file=sys.stderr)
+
+        bills_index_uc3 = json.loads((BASE / "mock_data" / "uc3" / "bills_index.json").read_text())
+        for rec in bills_index_uc3:
+            pdf_path = UC3_BILLS / rec["file"]
+            if pdf_path.exists() and pdf_path.stat().st_size > _PREWARM_SIZE_THRESHOLD:
+                print(
+                    f"[cdc-mcp-server] pre-warming brokerage-bill cache: {rec['bill_id']} "
+                    f"({pdf_path.stat().st_size} bytes)",
+                    file=sys.stderr,
+                )
+                try:
+                    _extract_and_redact_cached(_brokerage_bill_text_cache, rec["bill_id"], pdf_path)
+                except LowConfidenceDetectionError as exc:
+                    print(f"[cdc-mcp-server] pre-warm: {rec['bill_id']} quarantined: {exc}", file=sys.stderr)
 
         bills_index_uc3 = json.loads((BASE / "mock_data" / "uc3" / "bills_index.json").read_text())
         for rec in bills_index_uc3:

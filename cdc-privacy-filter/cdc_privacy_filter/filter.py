@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 
 from .context_map import ContextMap
+from .fuzzy_names import find_fuzzy_name_spans
 from .model_backend import ModelBackend, NoOpModelBackend, Span
 from .patterns import (
     ACCOUNT_NO_RE,
@@ -160,6 +161,26 @@ class PrivacyFilter:
                 spans.append(Span(start, end, category, canonical))
                 claimed.append((start, end))
 
+        # 2c. Fuzzy fund/broker name matching (Layer 2c) — catches
+        #     spelling/formatting variants of a KNOWN fund or broker
+        #     that step 2's exact literal alternation doesn't cover
+        #     (glued words, truncation, reordering, inserted
+        #     abbreviations) without needing a new literal entry added
+        #     to KNOWN_FUND_NAMES/KNOWN_BROKER_NAMES every time one
+        #     appears. See fuzzy_names.py's module docstring for the
+        #     design and the real gap (LIPF-ESF variants, 2026-12-06
+        #     UC3 run) that motivated it. Runs after step 2 (exact
+        #     match always wins first — cheaper and certain whenever it
+        #     hits) and before step 2.5 (so a fuzzy-matched fund/broker
+        #     name claims its span before the person-name anchor
+        #     fallback could otherwise misread it as a person) — same
+        #     ordering rationale step 2 itself already documents.
+        for start, end, category, canonical in find_fuzzy_name_spans(text):
+            if overlaps(start, end):
+                continue
+            spans.append(Span(start, end, category, canonical))
+            claimed.append((start, end))
+
         # 2.5. Context-anchored person names (Layer 2b) — short/common
         #      Pakistani names (e.g. "Ahmed Muhammad") that Layer 1 (the
         #      model) misses ENTIRELY when they sit right after specific
@@ -167,12 +188,12 @@ class PrivacyFilter:
         #      ... FUND ACCOUNT", etc.) — see patterns.py's
         #      find_contextual_person_spans() docstring for the full
         #      root-cause writeup from the live UC2 workshop. Runs after
-        #      known fund/broker names (step 2) so a legitimate fund or
-        #      broker name sitting in one of these same slots is claimed
-        #      there first and never reaches here as a false PERSON tag;
-        #      runs before the model (step 3) so this deterministic catch
-        #      always wins on overlap, same "Layer 2 wins" convention as
-        #      every other pattern in this file.
+        #      known fund/broker names (steps 2 and 2c) so a legitimate
+        #      fund or broker name sitting in one of these same slots is
+        #      claimed there first and never reaches here as a false
+        #      PERSON tag; runs before the model (step 3) so this
+        #      deterministic catch always wins on overlap, same "Layer 2
+        #      wins" convention as every other pattern in this file.
         for start, end, candidate in find_contextual_person_spans(text):
             if overlaps(start, end):
                 continue

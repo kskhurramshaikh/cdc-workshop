@@ -419,3 +419,72 @@ def test_labeled_account_number_variants_redacted():
     assert "2001050705" not in redacted
     assert redacted.count("[ACCOUNT_NO_") == 3
     assert pf.deredact(redacted) == LABELED_ACCOUNT_NO_VARIANTS_EXCERPT
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-11 UC1/UC2 recall measurement fixes. Values below are synthetic
+# stand-ins with the same shapes as the leaks found in the real corpus.
+# ---------------------------------------------------------------------------
+
+SLASH_MONTH_DATE_EXCERPT = (
+    "30/JUN/26 01/JUL/26 PROFIT PAID TO ACCOUNT #\n"
+    "21/JUL/26           OUTFLOW RTGS CHQ # 10603366   10603366\n"
+)
+
+
+def test_slash_month_short_year_dates_redacted():
+    """ABHI Microfinance's DD/MON/YY transaction dates leaked on every
+    row; cheque numbers on the same rows must stay intact."""
+    pf = PrivacyFilter()
+    redacted = pf.redact(SLASH_MONTH_DATE_EXCERPT)
+    assert "JUN/26" not in redacted and "JUL/26" not in redacted
+    assert redacted.count("[DATE_") == 3
+    assert "10603366" in redacted
+    assert pf.deredact(redacted) == SLASH_MONTH_DATE_EXCERPT
+
+
+SPACE_MONTH_SHORT_YEAR_EXCERPT = (
+    "02 JUL 26                                     151,338,299.43\n"
+    "01 AUG 26          AAACT26183Q26G Profit - Capitalise        01 JUL 26\n"
+)
+
+
+def test_space_month_short_year_dates_redacted():
+    """U Microfinance's 'DD MON YY' book/value dates (2-digit year)."""
+    pf = PrivacyFilter()
+    redacted = pf.redact(SPACE_MONTH_SHORT_YEAR_EXCERPT)
+    assert " JUL 26" not in redacted and "AUG 26" not in redacted
+    assert redacted.count("[DATE_") == 3
+    assert "151,338,299.43" in redacted
+    assert pf.deredact(redacted) == SPACE_MONTH_SHORT_YEAR_EXCERPT
+
+
+def test_hyphen_month_date_wrapped_across_lines_redacted():
+    """A bill's PDF text wrapped '01-OCT-' and '2025' onto two lines."""
+    text = "charges for the Period from 01-OCT-\n2025 to 31-10-2025. The relevant"
+    pf = PrivacyFilter()
+    redacted = pf.redact(text)
+    assert "2025 to" not in redacted
+    assert redacted.count("[DATE_") == 2
+    assert pf.deredact(redacted) == text
+
+
+def test_compact_dates_in_slash_reference_redacted():
+    """VisionMax-template broker bills print the billing period as
+    'Ref: YYYYMMDD/YYYYMMDD-CLIENT'."""
+    text = " Ref: 20250801/20250831-CM0471\n Ref: 20250901/20250930-000477\n"
+    pf = PrivacyFilter()
+    redacted = pf.redact(text)
+    assert "2025080" not in redacted and "20250831" not in redacted
+    assert "20250901" not in redacted and "20250930" not in redacted
+    assert pf.deredact(redacted) == text
+
+
+def test_bare_eight_digit_cheque_numbers_not_treated_as_dates():
+    """Cheque/reference numbers are bare 8-digit runs and UC2
+    reconciliation needs them intact — only slash-adjacent compact
+    dates are claimed."""
+    text = "INWARD CLEARING realized   20250806   10610306\nChq: 55669202\n"
+    pf = PrivacyFilter()
+    redacted = pf.redact(text)
+    assert "20250806" in redacted and "10610306" in redacted and "55669202" in redacted

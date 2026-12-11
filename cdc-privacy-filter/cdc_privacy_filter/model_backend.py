@@ -33,10 +33,36 @@ own. `PrivacyFilter()`'s own default stays NoOpModelBackend too —
 nothing here downloads a model just because the package was
 imported; the MCP server opts in explicitly via
 `default_model_backend()`.
+
+Confidence handling (fail-closed, not fail-open)
+--------------------------------------------------
+Earlier versions of this backend treated every entity scoring below
+`min_score` identically to one the model never proposed at all: it
+was dropped, silently, with no record that detection had even been
+uncertain about that span. That is a fail-open design — when the
+model isn't sure, the text passes through unredacted, and nothing
+downstream can tell the difference between "the model found no PII
+here" and "the model found something, wasn't confident, and we threw
+that signal away."
+
+This backend now treats those two cases differently:
+
+  - Below `uncertain_floor`: genuine noise. Dropped, same as before.
+  - Between `uncertain_floor` and `min_score`: an *uncertain* hit.
+    Redacted anyway (the conservative direction for a privacy filter
+    — when unsure whether something is PII, treat it as PII) and
+    counted in `last_uncertain_count` so a caller can decide whether
+    this document has too many uncertain spans to auto-process
+    without review.
+  - At or above `min_score`: a confident hit, as before.
+
+`last_uncertain_count` reflects only the most recent `detect()` call
+and is reset at the start of each one.
 """
 
 from __future__ import annotations
 
+import re
 import sys
 from typing import NamedTuple, Protocol
 
@@ -60,6 +86,11 @@ class NoOpModelBackend:
     isn't installed/reachable, or anywhere a caller wants the regex
     layer to run on its own (fast, offline, deterministic)."""
 
+    # Present so callers can read this attribute uniformly regardless
+    # of which backend is active (see server.py's _redact()) rather
+    # than needing a getattr/hasattr check at every call site.
+    last_uncertain_count = 0
+
     def detect(self, text: str) -> list[Span]:
         return []
 
@@ -82,6 +113,26 @@ _LABEL_TO_CATEGORY = {
 }
 
 
+_DIGITS_COMMAS_RE = re.compile(r"[\d,]+")
+
+
+def _looks_like_amount(text: str, start: int, end: int) -> bool:
+    """True when text[start:end] is a money amount or a fragment of one
+    (see the DATE guard in OpenAIPrivacyFilterBackend.detect)."""
+    span = text[start:end]
+    if not _DIGITS_COMMAS_RE.fullmatch(span):
+        return False
+    if "," in span:
+        return True
+    after = text[end:end + 2]
+    before = text[max(0, start - 2):start]
+    if len(after) == 2 and after[0] in ".," and after[1].isdigit():
+        return True
+    if len(before) == 2 and before[1] in ".," and before[0].isdigit():
+        return True
+    return False
+
+
 class OpenAIPrivacyFilterBackend:
     """Layer 1: wraps the `openai/privacy-filter` token-classification
     model. Loads lazily on first `detect()` call (not at construction)
@@ -100,9 +151,21 @@ class OpenAIPrivacyFilterBackend:
     MAX_CHUNK_CHARS = 3000
     CHUNK_OVERLAP_CHARS = 150
 
-    def __init__(self, min_score: float = 0.5):
+    def __init__(self, min_score: float = 0.5, uncertain_floor: float = 0.2):
         self.min_score = min_score
+        # Entities scoring below this are treated as noise and dropped,
+        # same as before this file tracked confidence at all. Entities
+        # scoring at or above it, but below min_score, are "uncertain":
+        # redacted conservatively rather than silently let through. See
+        # the module docstring for the reasoning.
+        self.uncertain_floor = uncertain_floor
         self._pipeline = None  # lazy
+        # Uncertain-span count from the most recent detect() call only
+        # — reset at the top of every call. A caller (server.py) reads
+        # this right after calling detect()/redact() to decide whether
+        # this document had too many low-confidence spans to
+        # auto-process without a human looking at it.
+        self.last_uncertain_count = 0
 
     def _ensure_loaded(self):
         if self._pipeline is not None:
@@ -154,6 +217,7 @@ class OpenAIPrivacyFilterBackend:
     PIPELINE_BATCH_SIZE = 8
 
     def detect(self, text: str) -> list[Span]:
+        self.last_uncertain_count = 0
         if not text.strip():
             return []
         self._ensure_loaded()
@@ -189,15 +253,18 @@ class OpenAIPrivacyFilterBackend:
             for j, entities in zip(non_blank_idx, batch_results):
                 start_off, _ = batch_bounds[j]
                 for ent in entities:
-                    # min_score was accepted by __init__ but never actually
-                    # applied — found while testing the batching change
-                    # above: a low-confidence false positive ("Profit"
-                    # tagged private_person at score 0.59) was passing
-                    # straight through. This only drops spans *below* the
-                    # threshold the caller already asked for; it can't
-                    # suppress a genuine high-confidence PII hit.
-                    if ent["score"] < self.min_score:
+                    score = ent["score"]
+                    # Fail-closed confidence handling — see module
+                    # docstring. Below the noise floor: drop, same as
+                    # always. At or above it but below min_score: an
+                    # uncertain hit — redact it anyway (the safe
+                    # direction for a privacy filter) and count it so
+                    # the caller can decide whether this document has
+                    # too many uncertain spans to auto-process.
+                    if score < self.uncertain_floor:
                         continue
+                    if score < self.min_score:
+                        self.last_uncertain_count += 1
                     category = _LABEL_TO_CATEGORY.get(ent["entity_group"])
                     if category is None:
                         continue
@@ -214,6 +281,39 @@ class OpenAIPrivacyFilterBackend:
                     while end > start and text[end - 1].isspace():
                         end -= 1
                     if start >= end:
+                        continue
+                    # Expand to the nearest word boundary on both sides.
+                    #
+                    # Found live during the 2026-12-03 Faysal Bank demo: the
+                    # model's "simple" aggregation strategy can hand back a
+                    # span that starts or ends partway through a contiguous
+                    # run of letters/digits — e.g. tagging only "PROF" out of
+                    # "PROFIT/LOSS" as PERSON, and only "LOS" out of the
+                    # following "LOSS", never either whole word. Left alone,
+                    # that produces exactly what showed up on screen: the
+                    # pseudonym glued onto half the real word, with the
+                    # other half left behind as a visible fragment (e.g.
+                    # "[PERSON_017]IT/[PERSON_018]S"). There is no
+                    # legitimate PII span in this corpus that starts or ends
+                    # mid-word — every real entity (a name, an address
+                    # line, a date) is bounded by whitespace or punctuation
+                    # — so snapping a span's edges outward to the enclosing
+                    # alnum word is always a repair here, never a false
+                    # widening into unrelated text.
+                    while start > 0 and text[start - 1].isalnum():
+                        start -= 1
+                    while end < len(text) and text[end].isalnum():
+                        end += 1
+                    # Found by the 2026-12-11 UC1/UC2 recall measurement:
+                    # the model tagged part of a money amount in a broker
+                    # bill's brokerage column as a DATE, leaving
+                    # "[DATE_047].08" in place of the amount — which
+                    # corrupts the figures reconciliation depends on. A
+                    # DATE span made only of digits and commas that either
+                    # contains a thousands comma or sits against a
+                    # decimal/thousands separator followed by a digit is a
+                    # monetary amount (or a fragment of one), never a date.
+                    if category == "DATE" and _looks_like_amount(text, start, end):
                         continue
                     key = (start, end, category)
                     if key in seen:

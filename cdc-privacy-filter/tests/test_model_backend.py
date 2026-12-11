@@ -270,3 +270,22 @@ def test_batching_preserves_span_offsets_and_dedup_across_batches():
     # Confirm absolute offsets are correct (not left as chunk-relative).
     for span in spans:
         assert text[span.start:span.end] == span.text
+
+
+def test_amount_fragments_are_not_dates():
+    """2026-12-11 measurement: the model tagged part of a money amount
+    as DATE ('[DATE_047].08'). Amounts must never be accepted as DATE."""
+    from cdc_privacy_filter.model_backend import _looks_like_amount
+
+    t = "4,575.00  10,201.08  1,407.89"
+    i = t.index("10,201")
+    assert _looks_like_amount(t, i, i + len("10,201"))
+    j = t.index("201.08")
+    assert _looks_like_amount(t, j, j + 3)          # "201" fragment after a comma
+    k = t.index("4,575")
+    assert _looks_like_amount(t, k, k + 1)          # "4" before a thousands comma
+    d = "Dated 2025 and 31-08-2025."
+    y = d.index("2025")
+    assert not _looks_like_amount(d, y, y + 4)      # a bare year is not an amount
+    z = d.index("31-08-2025")
+    assert not _looks_like_amount(d, z, z + 10)
