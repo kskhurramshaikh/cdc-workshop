@@ -133,6 +133,21 @@ def _looks_like_amount(text: str, start: int, end: int) -> bool:
     return False
 
 
+# One or more money amounts separated by whitespace, each written with
+# thousands separators and/or a 2-decimal part, e.g. "58,316.28" or the bare
+# totals row "58,316.28   8,747.44   67,063.72".
+_MONEY_RUN_RE = re.compile(
+    r"\s*(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+\.\d{2})"
+    r"(?:\s+(?:\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+\.\d{2}))*\s*"
+)
+
+
+def _is_money_run(text: str, start: int, end: int) -> bool:
+    """True when text[start:end] is only money amounts (see the guard in
+    OpenAIPrivacyFilterBackend.detect for PHONE/ACCOUNT_NO/SECRET spans)."""
+    return bool(_MONEY_RUN_RE.fullmatch(text[start:end]))
+
+
 class OpenAIPrivacyFilterBackend:
     """Layer 1: wraps the `openai/privacy-filter` token-classification
     model. Loads lazily on first `detect()` call (not at construction)
@@ -314,6 +329,15 @@ class OpenAIPrivacyFilterBackend:
                     # decimal/thousands separator followed by a digit is a
                     # monetary amount (or a fragment of one), never a date.
                     if category == "DATE" and _looks_like_amount(text, start, end):
+                        continue
+                    # Found in the spAIne pilot (2026-12-17): on a UC3
+                    # brokerage bill the model tagged the bare totals row
+                    # "58,316.28  8,747.44  67,063.72" as a phone number,
+                    # so the Brokerage Amount could not be read. A phone,
+                    # account number or secret is never written as money.
+                    if category in ("PHONE", "ACCOUNT_NO", "SECRET") and (
+                        _is_money_run(text, start, end) or _looks_like_amount(text, start, end)
+                    ):
                         continue
                     key = (start, end, category)
                     if key in seen:

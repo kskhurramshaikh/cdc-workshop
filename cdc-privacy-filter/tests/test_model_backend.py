@@ -289,3 +289,18 @@ def test_amount_fragments_are_not_dates():
     assert not _looks_like_amount(d, y, y + 4)      # a bare year is not an amount
     z = d.index("31-08-2025")
     assert not _looks_like_amount(d, z, z + 10)
+
+
+def test_money_amounts_are_never_masked_as_phone_or_account():
+    # spAIne pilot 2026-12-17: the model tagged a UC3 bill's bare totals row
+    # as a phone number, hiding the Brokerage Amount.
+    row = "Total\n58,316.28           8,747.44                     67,063.72\nPhone : 021-32413822"
+    s = row.index("58,316.28"); e = row.index("67,063.72") + len("67,063.72")
+    p = row.index("021-32413822")
+    backend = _backend_with_fake_pipeline({row: [
+        _ent("private_phone", s, e, 0.95),                       # money run: must be dropped
+        _ent("account_number", s, s + len("58,316.28"), 0.95),   # single amount: dropped
+        _ent("private_phone", p, p + len("021-32413822"), 0.95), # real phone: kept
+    ]})
+    spans = backend.detect(row)
+    assert [sp.text for sp in spans] == ["021-32413822"]
