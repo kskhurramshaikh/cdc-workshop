@@ -108,6 +108,21 @@ def test_account_no_dashed_format():
     assert pf.deredact(redacted) == ABHI_EXCERPT
 
 
+def test_billing_period_year_month_is_not_masked_as_account_no():
+    # Found in the spAIne pilot (2026-12-17): the label-free account-number
+    # fallback masked billing periods like "2025-08", so UC1 periods could
+    # not be reconciled against the liability export.
+    pf = _fresh_filter()
+    for text in ('{"period": "2025-08"}', "period 2025-08", "Period: 2026-10."):
+        redacted = pf.redact(text)
+        assert "ACCOUNT_NO" not in redacted, redacted
+    # Real dashed account numbers are still caught by the same fallback.
+    redacted = pf.redact("Ref 0501-195629-0450-00 credited")
+    assert "0501-195629-0450-00" not in redacted
+    # A 4-2 run that is not a valid year-month is still treated as a number.
+    assert "ACCOUNT_NO" in pf.redact("ref 2025-13 posted")
+
+
 DATE_EXCERPT = """
 With Reference that the following details are Brokerage, WHT & SST on
 Ready the Trade for the Dedicated Stock Fund(DSF) from 01-08-2025 to

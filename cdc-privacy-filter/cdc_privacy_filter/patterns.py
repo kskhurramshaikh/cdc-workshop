@@ -73,7 +73,13 @@ CNIC_RE = re.compile(r"\b\d{5}-\d{7}-\d\b|\b\d{13}\b")
 ACCOUNT_NO_RE = re.compile(
     r"\b(?:Account(?:\s+Statement)?|A/c|Acc\.?\s*No\.?)"
     r"\s*(?:No\.?|#)?\s*[:.\-]?\s*(?:PKR\s*)?((?:\d{2,8}-){1,3}\d{2,8}|\d{6,20})"
-    r"|(?<![\w.,-])((?:\d{2,8}-){1,3}\d{2,8}|\d{14,18})(?![\w.,-])",
+    # Not a bare year-month (YYYY-MM, e.g. a billing period "2025-08"):
+    # found 2026-12-17 in the spAIne pilot, where the label-free fallback
+    # below masked every UC1 billing period as [ACCOUNT_NO_x], so periods
+    # could no longer be reconciled. A month is not personal data, and no
+    # account number in the corpus has this 4-2 shape.
+    r"|(?<![\w.,-])(?!(?:19|20)\d{2}-(?:0[1-9]|1[0-2])(?![\w.,-]))"
+    r"((?:\d{2,8}-){1,3}\d{2,8}|\d{14,18})(?![\w.,-])",
     re.IGNORECASE,
 )
 
