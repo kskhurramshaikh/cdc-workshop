@@ -9,6 +9,8 @@ runs locally; nothing here makes a network call.
 
 from __future__ import annotations
 
+import re
+
 from collections import Counter, defaultdict
 
 from .context_map import ContextMap
@@ -104,6 +106,10 @@ def _propagate_known_pii_values(text: str, spans: list[Span]) -> list[Span]:
     return merged
 
 
+
+# A pseudonym this filter itself produced, e.g. [BROKER_003] or [ACCOUNT_NO_012].
+_PLACEHOLDER_RE = re.compile(r"\[[A-Z][A-Z_]*_\d{3,}\]")
+
 class PrivacyFilter:
     def __init__(
         self,
@@ -117,7 +123,13 @@ class PrivacyFilter:
 
     def _collect_spans(self, text: str) -> list[Span]:
         spans: list[Span] = []
-        claimed: list[tuple[int, int]] = []
+        # Sarhad's own placeholders (e.g. [FUND_001], [ACCOUNT_NO_012]) are
+        # already safe: pre-claim them so no layer can mask them again.
+        # Found in the spAIne pilot (2026-12-17): agents pass masked text
+        # on to other agents, Sarhad runs again at the SmartRouter gate, and
+        # Layer 1 tagged "[FUND_001]" itself as a secret, producing
+        # "[[SECRET_001]]" and breaking the fund match downstream.
+        claimed: list[tuple[int, int]] = [m.span() for m in _PLACEHOLDER_RE.finditer(text)]
 
         def overlaps(a_start: int, a_end: int) -> bool:
             return any(a_start < c_end and c_start < a_end for c_start, c_end in claimed)

@@ -503,3 +503,20 @@ def test_bare_eight_digit_cheque_numbers_not_treated_as_dates():
     pf = PrivacyFilter()
     redacted = pf.redact(text)
     assert "20250806" in redacted and "10610306" in redacted and "55669202" in redacted
+
+
+def test_existing_placeholders_are_never_masked_again():
+    # Found in the spAIne pilot (2026-12-17): masked text passed between
+    # agents is masked again at the SmartRouter gate, and "[FUND_001]"
+    # became "[[SECRET_001]]". Placeholders must pass through untouched.
+    class _TagsEverythingInBrackets:
+        def detect(self, text):
+            import re
+            return [Span(m.start(), m.end(), "SECRET", m.group()) for m in re.finditer(r"\[[A-Z_0-9]+\]", text)]
+
+    pf = PrivacyFilter(context_map=ContextMap(), model_backend=_TagsEverythingInBrackets())
+    text = '{"broker_name": "[BROKER_003]", "fund": "[FUND_001]", "acct": "[ACCOUNT_NO_012]", "period": "2025-08"}'
+    assert pf.redact(text) == text
+    # Real values next to placeholders are still masked.
+    redacted = pf.redact('{"fund": "[FUND_001]", "iban": "PK38NBPA0082003002200677"}')
+    assert "[FUND_001]" in redacted and "PK38NBPA0082003002200677" not in redacted
