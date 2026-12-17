@@ -520,3 +520,14 @@ def test_existing_placeholders_are_never_masked_again():
     # Real values next to placeholders are still masked.
     redacted = pf.redact('{"fund": "[FUND_001]", "iban": "PK38NBPA0082003002200677"}')
     assert "[FUND_001]" in redacted and "PK38NBPA0082003002200677" not in redacted
+
+
+def test_seven_digit_amounts_are_not_masked_as_ntn():
+    # Found in the spAIne pilot (2026-12-17): "1525345.00" on a bank
+    # statement had its rupee part masked as an NTN, leaving ".00".
+    pf = _fresh_filter()
+    for text in ("Credit 1525345.00 Cr", "balance 9876543.21", "amount 1234567,50"):
+        assert pf.redact(text) == text, text
+    # Real bare NTNs are still caught.
+    assert "1234567" not in pf.redact("NTN # 1234567")
+    assert "3536119" not in pf.redact("Tax no 3536119 issued")

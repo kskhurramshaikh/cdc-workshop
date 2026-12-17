@@ -36,9 +36,14 @@ NTN_STRUCTURED_RE = re.compile(
     r"\bS?\d{2}-\d{2}-\d{4}-\d{3}-\d{2}\b"      # 17-00-9805-173-46
     r"|\bS?\d{13}\b"                             # 1700853101682
 )
+# The bare 7-digit form must not be followed by a decimal part: an amount
+# printed without thousands separators (e.g. "1525345.00" on a U Micro
+# Finance statement) is money, not a tax number. Found in the spAIne pilot
+# (2026-12-17): the whole-rupee part was masked as [NTN_033], leaving
+# ".00" behind, so the reconciler had to back the amount out of balances.
 NTN_BARE_RE = re.compile(
     r"\bS?\d{7}-\d\b"                           # 1234567-8 / S0860170-4
-    r"|\bS?\d{7}\b"                              # 3536119 (bare, lowest priority)
+    r"|\bS?\d{7}\b(?![.,]\d)"                    # 3536119 (bare, lowest priority; not an amount)
 )
 NTN_RE = re.compile(NTN_STRUCTURED_RE.pattern + "|" + NTN_BARE_RE.pattern)
 
