@@ -111,6 +111,16 @@ ACCOUNT_NO_RE = re.compile(
 # mistook that for "part of a longer chain" and blocked a genuine date.
 DATE_RE = re.compile(r"\b\d{1,2}[-/]\d{1,2}[-/]\d{4}\b")
 
+# The same dates with a two-digit year, e.g. 06-06-26 or 08/07/26 (Bank of
+# Khyber statements write their transaction and value dates this way). Without
+# this they fell through to ACCOUNT_NO_RE and were masked as [ACCOUNT_NO_n], so
+# nothing downstream could tell they were dates. Day and month are range-checked
+# (01-31, 01-12) so short digit groups that are not dates are left to the
+# patterns after this one.
+SHORT_YEAR_DATE_RE = re.compile(
+    r"(?<![\d/-])(?:0?[1-9]|[12]\d|3[01])([-/])(?:0?[1-9]|1[0-2])\1\d{2}(?![\d/-])"
+)
+
 # Word-format dates, e.g. "September 1, 2025" (bill issue dates, UC1) and
 # "01 OCT 2026" / "5 October 2026" (statement period dates, UC2 — seen in
 # both all-caps abbreviated and mixed-case full-name forms). Enumerable
@@ -346,6 +356,7 @@ STRUCTURED_PATTERNS = [
     # more specific composite form must claim its full span first.
     ("NTN", NTN_STRUCTURED_RE),
     ("DATE", DATE_RE),
+    ("DATE", SHORT_YEAR_DATE_RE),
     ("DATE", MONTH_DATE_RE),
     ("DATE", COMPACT_REF_DATE_RE),
     ("PHONE", PHONE_LABELED_RE),

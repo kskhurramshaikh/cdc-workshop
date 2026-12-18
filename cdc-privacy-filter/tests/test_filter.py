@@ -531,3 +531,17 @@ def test_seven_digit_amounts_are_not_masked_as_ntn():
     # Real bare NTNs are still caught.
     assert "1234567" not in pf.redact("NTN # 1234567")
     assert "3536119" not in pf.redact("Tax no 3536119 issued")
+
+
+def test_two_digit_year_dates_are_dates_not_account_numbers():
+    """Found in the spAIne UC2 run (Bank of Khyber layout): transaction and
+    value dates written DD-MM-YY (06-06-26) were masked as [ACCOUNT_NO_n],
+    so no agent could tell they were dates. They must be DATE tokens."""
+    pf = _fresh_filter()
+    redacted = pf.redact("1  06-06-26 01-06-26 Profit - Capitalise   0.00   2,412.77   594,253.85\n"
+                         "2  08/07/26 08/07/26 Banker's Chq Issued  257.00  0.00  593,996.85")
+    for d in ("06-06-26", "01-06-26", "08/07/26"):
+        assert d not in redacted
+    assert "[ACCOUNT_NO_" not in redacted
+    assert redacted.count("[DATE_") >= 3
+    assert "2,412.77" in redacted and "594,253.85" in redacted
