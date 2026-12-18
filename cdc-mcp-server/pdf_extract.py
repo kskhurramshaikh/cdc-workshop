@@ -62,7 +62,20 @@ def _extract_with_pdfplumber(pdf_path: Path) -> str | None:
         text = "\n".join(pages_text)
     except Exception:
         return None
+    text = _tidy_layout(text)
     return text if text.strip() else None
+
+
+def _tidy_layout(text: str) -> str:
+    """pdfplumber's layout mode pads every line to the page width and keeps every empty row of the page grid.
+    Found in the spAIne UC2 run on Windows (no pdftotext there): a one-page statement with 1,528 characters of
+    text came back as 220,115 characters, and the privacy model, which reads every character, took 7 minutes on
+    it. Keep the layout's meaning (columns stay separated, lines stay in order) and drop the padding: trailing
+    spaces go, runs of 4+ spaces become 3, and runs of empty lines become one."""
+    import re
+    lines = [ln.rstrip() for ln in text.splitlines()]
+    text = "\n".join(re.sub(r" {4,}", "   ", ln) for ln in lines)
+    return re.sub(r"\n{3,}", "\n\n", text).strip("\n") + "\n"
 
 
 def extract_text(pdf_path: Path) -> str:
