@@ -108,7 +108,9 @@ reconciler can check the statement the same way every time. Copy figures exactly
   "header": {
     "bank_name": "Zarai Taraqiati Bank Limited",
     "account_title": "CDC TRUSTEE [FUND_004]",
+    "bank_name_found_in": "letterhead",
     "account_no": "[ACCOUNT_NO_002]",
+    "iban": "[IBAN_002]",
     "period_from": "[DATE_003]", "period_to": "[DATE_004]",
     "opening_balance": "2167.77",
     "closing_balance": "3602.77",
@@ -124,8 +126,11 @@ reconciler can check the statement the same way every time. Copy figures exactly
 ```
 
 Rules that keep every read the same:
-- `bank_name` is the bank **printed on the statement itself** (letterhead, header), not the name you
-  were given in the envelope. If the statement prints no bank name, use `null`.
+- `bank_name` is the bank **as printed anywhere on the statement itself** — letterhead, heading, product
+  name, branch line or footer — copied exactly as printed (e.g. `"BOK Financial Institutions SA"`), not the
+  name you were given in the envelope. Put where you found it in `bank_name_found_in` (e.g. `"product name"`).
+  Use `null` only if no bank name or bank code is printed anywhere.
+- `iban`: the IBAN printed on the statement, exactly as printed (a privacy token stays a token), or `null`.
 - A header figure the statement does not print is `null` — never compute it, never copy it from elsewhere.
 - `order` is `oldest_first` or `newest_first`, as the rows appear on the statement.
 - `row` numbers follow the statement's own order, starting at 1. Opening-balance / brought-forward lines

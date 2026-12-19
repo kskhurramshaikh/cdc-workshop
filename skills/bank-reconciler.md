@@ -38,8 +38,10 @@ Work only from these and the tools below. Privacy tokens are values: compare and
      Pakistan, ZTBL = Zarai Taraqiati Bank Limited, FMFB = The First MicroFinanceBank, MMBL = Mobilink
      Microfinance Bank, UMFB / U Bank = U Microfinance Bank, ABHI = ABHI Microfinance Bank, HBL MfB = HBL
      Microfinance Bank (not HBL);
-   - the account number printed on the statement is identical to the envelope's `account_no` (same digits, or
-     the same privacy token).
+   - the account number or IBAN printed on the statement is identical to the envelope's `account_no` or `iban`
+     (same digits, or the same privacy token).
+   `header.bank_name` may come from the letterhead, product name or branch line (`header.bank_name_found_in`);
+   all of these count.
    Fail if the statement names a different bank, or if neither the name/code nor the account number matches.
 
 2. **rows_complete** — Every transaction has a `date`, a `description`, and exactly one of `debit`/`credit`
@@ -87,8 +89,8 @@ Report all seven checks in `checks`, in this order, every time — including the
 - A banker's cheque 67582901 debited 454,761.03, and a credit of 454,761.03 whose description mentions cheque
   67582901 (or "returned"): **offsetting_pairs fails** (linked). If a description also contains the bank's
   keyword, **reversal_keywords fails** too; `reason_code` is `reversal_keywords` (the first in order).
-- The statement prints "BOK Financial Institutions SA" and the envelope lists "The Bank of Khyber":
-  **statement_identity passes** (BOK is its code).
+- The statement prints "BOK Financial Institutions SA" in its product name and the envelope lists "The Bank of
+  Khyber": **statement_identity passes** (BOK is its code; a product-name line counts).
 - Envelope lists "The First MicroFinanceBank" but the statement header prints "ABHI Microfinance Bank" and the
   account number differs: **statement_identity fails**. Report the other checks too.
 - Three rows whose running balance does not follow from the row above: **running_balance fails**, naming the
