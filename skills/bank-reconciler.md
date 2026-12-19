@@ -43,7 +43,10 @@ Work only from these and the tools below. Privacy tokens are values: compare and
      (same digits, or the same privacy token).
    `header.bank_name` may come from the letterhead, product name or branch line (`header.bank_name_found_in`);
    all of these count.
-   Fail if the statement names a different bank, or if neither the name/code nor the account number matches.
+   Fail if the statement names a different bank — this wins over a matching account number or IBAN (a statement
+   printing another bank's name under this envelope may be filed under the wrong bank; a person checks it).
+   Also fail if neither the name/code nor the account number matches. The account route is for statements
+   that print no bank name at all, or only a name or code you cannot place.
 
 2. **rows_complete** — Every transaction has a `date`, a `description`, and exactly one of `debit`/`credit`
    with a positive amount. Fail if any row breaks this; list the rows.
@@ -97,6 +100,8 @@ Report all seven checks in `checks`, in this order, every time — including the
   Khyber": **statement_identity passes** (BOK is its code; a product-name line counts).
 - Envelope lists "The First MicroFinanceBank" but the statement header prints "ABHI Microfinance Bank" and the
   account number differs: **statement_identity fails**. Report the other checks too.
+- Same envelope and the same printed "ABHI Microfinance Bank", but the account number and IBAN are identical to
+  the envelope's: **statement_identity still fails** — a different bank is named.
 - Three rows whose running balance does not follow from the row above: **running_balance fails**, naming the
   first row that breaks.
 - Balances roll forward, totals match, no keywords, no linked pairs: **ready**, with every row in `lines`.
