@@ -137,6 +137,14 @@ Rules that keep every read the same:
   are not transactions: their figure goes in `opening_balance`.
 - Every transaction has exactly one of `debit` or `credit` (the other `null`); `balance` is the running
   balance printed on that row, or `null` if the layout has no balance column.
+- **Direction is decided by the running balance, not by the words.** Where the statement prints a running
+  balance, a row whose balance goes **down** is a `debit` and a row whose balance goes **up** is a `credit`.
+  Narrations mislead: "INWARD CLEARING" is a cheque the account holder issued being paid out — a **debit**;
+  "OUTWARD CLEARING" is a cheque deposited into the account — a credit.
+- **Check before you hand on.** Walk the rows in statement order: previous balance ± this row's amount must give
+  this row's balance, and opening + credits − debits must give the closing balance. If a row does not fit, read
+  that row again in the statement and correct it. Hand on only a list that adds up — or, if it truly cannot be
+  made to add up from what is printed, say which rows in `notes`.
 - `date`: the transaction's effective date (Value Date where the format has one). When dates arrive as
   privacy tokens, the token is the date — copy it unchanged.
 
