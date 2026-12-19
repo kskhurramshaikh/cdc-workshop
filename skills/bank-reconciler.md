@@ -37,7 +37,7 @@ Work only from these and the tools below. Privacy tokens are values: compare and
      bank, by full name or its known short code — ignore case, punctuation and "Limited/Ltd/The/Bank/Financial
      Institutions". Known codes: BOK = The Bank of Khyber, BOP = The Bank of Punjab, NBP = National Bank of
      Pakistan, ZTBL = Zarai Taraqiati Bank Limited, FMFB = The First MicroFinanceBank, MMBL = Mobilink
-     Microfinance Bank, UMFB / U Bank = U Microfinance Bank, ABHI = ABHI Microfinance Bank, HBL MfB = HBL
+     Microfinance Bank (trades as "Mobilink Bank"), UMFB / U Bank = U Microfinance Bank, ABHI = ABHI Microfinance Bank, HBL MfB = HBL
      Microfinance Bank (not HBL);
    - the account number or IBAN printed on the statement is identical to the envelope's `account_no` or `iban`
      (same digits, or the same privacy token).
@@ -45,6 +45,9 @@ Work only from these and the tools below. Privacy tokens are values: compare and
    all of these count.
    Fail if the statement names a different bank — this wins over a matching account number or IBAN (a statement
    printing another bank's name under this envelope may be filed under the wrong bank; a person checks it).
+   "A different bank" means a name that identifies another institution — another bank's full name or code from
+   the list above, or a clearly unrelated bank. A shorter or trading form of the envelope bank's own name (e.g.
+   "Mobilink Bank" for Mobilink Microfinance Bank) is the same bank, not a different one.
    Also fail if neither the name/code nor the account number matches. The account route is for statements
    that print no bank name at all, or only a name or code you cannot place.
 
@@ -102,6 +105,8 @@ Report all seven checks in `checks`, in this order, every time — including the
   account number differs: **statement_identity fails**. Report the other checks too.
 - Same envelope and the same printed "ABHI Microfinance Bank", but the account number and IBAN are identical to
   the envelope's: **statement_identity still fails** — a different bank is named.
+- Envelope lists "Mobilink Microfinance Bank" and the statement prints "Mobilink Bank": **statement_identity
+  passes** — its trading name, the same bank.
 - Three rows whose running balance does not follow from the row above: **running_balance fails**, naming the
   first row that breaks.
 - Balances roll forward, totals match, no keywords, no linked pairs: **ready**, with every row in `lines`.
