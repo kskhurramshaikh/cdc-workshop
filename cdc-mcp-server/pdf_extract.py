@@ -30,6 +30,7 @@ whatever machine happens to run this server.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -47,6 +48,54 @@ def _extract_with_pdftotext(pdf_path: Path) -> str | None:
     if result.returncode == 0 and result.stdout.strip():
         return result.stdout
     return None
+
+
+_AMOUNT_WORD = re.compile(r"^\(?-?[\d,]+\.\d{2}\)?(?:\s?(?:Dr|Cr|DR|CR))?$")
+
+
+def _extract_with_rows(pdf_path: Path, cw: float = 4.2, line_tol: float = 3.0) -> str | None:
+    """Rebuild each printed line from the PDF's word positions: words on the same baseline stay on one line,
+    text starts where it is printed, and amounts end where they are printed, so a debit stays under "Debit"
+    and a credit under "Credit". Returns None (so the next method is tried) if pdfplumber is missing, the PDF
+    cannot be read, or it has no text layer (a scan)."""
+    try:
+        import pdfplumber
+    except ImportError:
+        return None
+    try:
+        pages = []
+        with pdfplumber.open(str(pdf_path)) as pdf:
+            for page in pdf.pages:
+                words = page.extract_words(x_tolerance=1.5, y_tolerance=2, keep_blank_chars=False)
+                words.sort(key=lambda w: (round(w["top"], 1), w["x0"]))
+                lines, cur, top = [], [], None
+                for w in words:
+                    if top is None or w["top"] - top > line_tol:
+                        if cur:
+                            lines.append(cur)
+                        cur, top = [w], w["top"]
+                    else:
+                        cur.append(w)
+                if cur:
+                    lines.append(cur)
+                out = []
+                for ln in lines:
+                    buf: list[str] = []
+                    for w in sorted(ln, key=lambda w: w["x0"]):
+                        t = w["text"]
+                        if _AMOUNT_WORD.match(t):
+                            start = max(0, round(w["x1"] / cw) - len(t))
+                        else:
+                            start = round(w["x0"] / cw)
+                        start = max(start, len(buf) + (1 if buf else 0))
+                        buf.extend(" " * (start - len(buf)))
+                        buf.extend(t)
+                    out.append("".join(buf).rstrip())
+                pages.append("\n".join(out))
+    except Exception:
+        return None
+    text = "\n\n".join(pages).strip("\n") + "\n"
+    return text if text.strip() else None
 
 
 def _extract_with_pdfplumber(pdf_path: Path) -> str | None:
@@ -79,6 +128,17 @@ def _tidy_layout(text: str) -> str:
 
 
 def extract_text(pdf_path: Path) -> str:
+    # 0. Rows rebuilt from word positions — keeps every printed line whole
+    #    and every amount under its own column heading. Found in the spAIne
+    #    UC2 repeatability test: `pdftotext -layout` split the ABHI statement's
+    #    amounts away from their rows, the Reader had to guess which column an
+    #    amount belonged to, and one run in three read three debits as credits.
+    #    Same amounts and the same masking as pdftotext on all 20 sample
+    #    statements; no value masked on one path is visible on the other.
+    text = _extract_with_rows(pdf_path)
+    if text is not None:
+        return text
+
     # 1. pdftotext -layout (poppler) — best fidelity, matches what the
     #    regex patterns were originally tuned against.
     text = _extract_with_pdftotext(pdf_path)
