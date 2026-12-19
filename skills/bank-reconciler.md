@@ -69,9 +69,11 @@ Work only from these and the tools below. Privacy tokens are values: compare and
 7. **offsetting_pairs** — A credit that points back to a debit on the same statement: same amount to the paisa,
    opposite direction, **and** a link between them — the credit's description contains the debit's cheque,
    instrument or reference number, or a return-type word (return, returned, reversal, reversed, rev, refund,
-   bounce, dishonour, cancel). Fail if any such linked pair exists (list both rows and the link). Same-amount
-   movements with no link are normal treasury flows on fund accounts and pass. Do not net or explain pairs
-   yourself — a person decides.
+   bounce, dishonour, cancel). A credit that brings a bank instrument back — a banker's cheque, pay order or
+   demand draft "encashment" or "cancellation" credited to this account — is also linked to a debit issuing the
+   same kind of instrument for the same amount, even when the two numbers differ. Fail if any such linked pair
+   exists (list both rows and the link). Same-amount movements with no link are normal treasury flows on fund
+   accounts and pass. Do not net or explain pairs yourself — a person decides.
 
 ## Decision
 
@@ -87,8 +89,9 @@ Report all seven checks in `checks`, in this order, every time — including the
 
 - A 100,000,000.00 RTGS outflow and an incoming RTGS credit of 100,000,000.00 with its own, different reference:
   **offsetting_pairs passes** (no link) — routine treasury movement.
-- A banker's cheque 67582901 debited 454,761.03, and a credit of 454,761.03 whose description mentions cheque
-  67582901 (or "returned"): **offsetting_pairs fails** (linked). If a description also contains the bank's
+- "Banker's Chq Issued, Cheque No. 67582901" debited 454,761.03, and on the same day "Banker Chq Encashment,
+  Instr No: 3536119" credited 454,761.03: **offsetting_pairs fails** (linked: the banker's cheque came back,
+  although the instrument number differs from the cheque number). If a description also contains the bank's
   keyword, **reversal_keywords fails** too; `reason_code` is `reversal_keywords` (the first in order).
 - The statement prints "BOK Financial Institutions SA" in its product name and the envelope lists "The Bank of
   Khyber": **statement_identity passes** (BOK is its code; a product-name line counts).

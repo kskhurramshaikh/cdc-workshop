@@ -545,3 +545,15 @@ def test_two_digit_year_dates_are_dates_not_account_numbers():
     assert "[ACCOUNT_NO_" not in redacted
     assert redacted.count("[DATE_") >= 3
     assert "2,412.77" in redacted and "594,253.85" in redacted
+
+
+def test_cheque_and_instrument_numbers_stay_visible():
+    """Found in the spAIne pilot (2026-12-19): a 7-digit instrument number was masked as a tax number, so the
+    reconciler could not compare it with the cheque number on the debit row."""
+    from cdc_privacy_filter.filter import PrivacyFilter
+    f = PrivacyFilter()
+    out = f.redact("Banker's Chq Issued Cheque No. 67582901\nBanker Chq Encashment Instr No: 3536119")
+    assert "Cheque No. 67582901" in out
+    assert "Instr No: 3536119" in out
+    # A tax number without an instrument label is still masked.
+    assert "4455667" not in PrivacyFilter().redact("Supplier NTN 4455667 registered")
