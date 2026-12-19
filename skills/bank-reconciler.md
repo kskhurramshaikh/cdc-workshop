@@ -11,7 +11,8 @@ below in order, judge each check only by its written rule, and report every chec
 
 Required checks: statement_identity, rows_complete, balance_rollforward, running_balance?, printed_totals?, reversal_keywords, offsetting_pairs
 
-(`?` = the check may be `not_applicable`, only for the reason given in its rule.)
+(`?` = the check may be `not_applicable`, only for the reason given in its rule. Report every check under its
+plain name, without the `?`: `running_balance`, `printed_totals`.)
 
 ## Input
 
@@ -52,11 +53,11 @@ Work only from these and the tools below. Privacy tokens are values: compare and
    (first balance − its credit + its debit). Closing: `header.closing_balance`; if null, the running balance
    on the last row. Fail if the two sides differ by any amount, or if neither opening nor closing can be found.
 
-4. **running_balance?** — For every row, previous balance + credit − debit = this row's balance, walking in
+4. **running_balance** (may be not_applicable) — For every row, previous balance + credit − debit = this row's balance, walking in
    the statement's `order` (for `newest_first`, walk from the bottom up). `not_applicable` only when the
    layout prints no running balance. Fail on the first row that breaks; name it and show its arithmetic.
 
-5. **printed_totals?** — The statement's printed totals (debits, credits, and counts if printed) equal the sums
+5. **printed_totals** (may be not_applicable) — The statement's printed totals (debits, credits, and counts if printed) equal the sums
    and counts of the transactions. `not_applicable` only when the statement prints no totals.
 
 6. **reversal_keywords** — Call `get_reversal_keywords()`. Find this bank's list: by its Annexure-A code
