@@ -90,28 +90,52 @@ should reflect.
 | Field | Notes |
 |---|---|
 | `statement_id` | from `list_bank_statements()` |
-| `date` | the transaction's effective date (Value Date where the format has one) — normalise to `DD/MM/YYYY` for downstream FMS formatting |
+| `date` | the transaction's effective date (Value Date where the format has one) — a privacy token stays exactly as it is; the write step restores the real date |
 | `description` | the narration, including any wrapped continuation lines, trimmed |
 | `debit` | numeric, or `null`/omit if this transaction is a credit |
 | `credit` | numeric, or `null`/omit if this transaction is a debit |
 | `balance` | running balance after this transaction, if you need it for reconciliation sanity checks |
 | `reference` | voucher/cheque/instrument number if present — useful for matching against FMS, not required |
 
-## Output
+## Output — always this shape
 
-One record per transaction, grouped under its `statement_id`:
+Hand on one object with the statement's **header** and its **transactions**, every time, so the
+reconciler can check the statement the same way every time. Copy figures exactly as printed
+(no rounding, commas removed); copy privacy tokens (`[DATE_12]`, `[ACCOUNT_NO_3]`) exactly as they are.
 
 ```json
 {
-  "statement_id": "ZTBL -1",
-  "date": "12/03/2026",
-  "description": "Remittances (Advices Credit) Voucher#20260312-10123275 WHT REVERSAL",
-  "credit": "1436.00",
-  "balance": "3602.77"
+  "header": {
+    "bank_name": "Zarai Taraqiati Bank Limited",
+    "account_title": "CDC TRUSTEE [FUND_004]",
+    "account_no": "[ACCOUNT_NO_002]",
+    "period_from": "[DATE_003]", "period_to": "[DATE_004]",
+    "opening_balance": "2167.77",
+    "closing_balance": "3602.77",
+    "printed_total_debits": "0.00", "printed_total_credits": "1436.00",
+    "printed_debit_count": 0, "printed_credit_count": 1,
+    "order": "oldest_first"
+  },
+  "transactions": [
+    {"row": 1, "date": "[DATE_005]", "description": "Remittances (Advices Credit) Voucher#20260312-10123275 WHT REVERSAL",
+     "debit": null, "credit": "1436.00", "balance": "3602.77", "reference": "20260312-10123275"}
+  ]
 }
 ```
 
-Hand the full list off to `bank-reconciler.md`.
+Rules that keep every read the same:
+- `bank_name` is the bank **printed on the statement itself** (letterhead, header), not the name you
+  were given in the envelope. If the statement prints no bank name, use `null`.
+- A header figure the statement does not print is `null` — never compute it, never copy it from elsewhere.
+- `order` is `oldest_first` or `newest_first`, as the rows appear on the statement.
+- `row` numbers follow the statement's own order, starting at 1. Opening-balance / brought-forward lines
+  are not transactions: their figure goes in `opening_balance`.
+- Every transaction has exactly one of `debit` or `credit` (the other `null`); `balance` is the running
+  balance printed on that row, or `null` if the layout has no balance column.
+- `date`: the transaction's effective date (Value Date where the format has one). When dates arrive as
+  privacy tokens, the token is the date — copy it unchanged.
+
+Hand the object to `bank-reconciler.md`.
 
 ## Edge cases to watch for (seen in the real sample set)
 

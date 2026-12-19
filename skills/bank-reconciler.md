@@ -1,111 +1,88 @@
 ---
 name: bank-reconciler
-description: Flag reversed/returned transactions in a bank statement's transaction list (from bank-statement-reader.md) using the real Annexure-A keyword list, and prepare entries for the FMS reconciliation upload. Second step in UC2 — feeds fms-upload-formatter.md.
+description: Reconcile one bank statement (from bank-statement-reader.md) with a fixed checklist — identity, completeness, balances, totals, Annexure-A reversal keywords and offsetting pairs — and hand ready statements to fms-upload-formatter.md. Second step in UC2.
 ---
 
 # Bank Reconciler
 
-## When to use this
+You reconcile one bank statement at a time and decide **ready** or **needs_review**. The same
+statement must get the same decision every time it is reconciled, so you work through the checklist
+below in order, judge each check only by its written rule, and report every check with its evidence.
 
-After `bank-statement-reader.md` has turned a statement into a
-transaction list, this skill flags which transactions are reversals/
-returns (so they're excluded or handled separately) and prepares the
-remaining transactions for the FMS reconciliation upload.
+Required checks: statement_identity, rows_complete, balance_rollforward, running_balance?, printed_totals?, reversal_keywords, offsetting_pairs
 
-## What's actually confirmed vs. still outstanding
+(`?` = the check may be `not_applicable`, only for the reason given in its rule.)
 
-Be upfront about this with whoever you're working with — don't quietly
-paper over the gap:
+## Input
 
-- **Reversal detection is real.** `get_reversal_keywords()` returns the
-  actual Annexure-A list CDC confirmed — bank code → the exact
-  keyword(s) that bank uses in its narration when a transaction is
-  reversed/returned. This works today.
-- **Matching against FMS's own ledger is not yet wired up.** The
-  original brief calls for "matching transactions against FMS
-  records" — there's no `get_fms_records`-style tool yet because CDC
-  hasn't confirmed that export's structure (see `context.txt` — still
-  outstanding, along with Letter/EPM decomposition logic and the GL
-  Close SOP). Until that's wired in, this skill works directly off the
-  bank statement itself: flag reversals, net them out, and hand off
-  what's left for the FMS reconciliation file. Full three-way
-  matching (statement ↔ FMS ledger ↔ reversal list) is a follow-up once
-  CDC delivers that export.
+The Reader hands you `{"header": {...}, "transactions": [...]}` (see `bank-statement-reader.md`) plus
+the Fetcher's envelope (the statement's listed `bank_name`, account title, account number token).
+Work only from these and the tools below. Privacy tokens are values: compare and copy them as they are.
 
-## Reversal detection
+## How to judge — the same way every time
 
-1. Call `get_reversal_keywords()`. It returns `{bank_code: [keyword, ...]}`,
-   e.g. `{"ZTBL": ["Reversal"], "HBL": ["CHQ Return-CLG CHQ(Only Cr)", "REVERSAL", "reverse"], ...}`.
-2. For each transaction from `bank-statement-reader.md`, look up the
-   keyword list for that statement's bank (match `bank_name` from
-   `list_bank_statements()` against the bank codes — e.g. "Zarai
-   Taraqiati Bank Limited" → `ZTBL`, "Habib Metropolitan..." isn't in
-   this list by that name, check the actual bank code conventions CDC
-   uses, not just the full legal name).
-3. Check the transaction's **full narration, including any wrapped
-   continuation line** (see `bank-statement-reader.md` — a keyword can
-   sit on its own line directly under the transaction it modifies, as
-   seen in the real ZTBL sample: `REVERSAL` appears alone on the line
-   below a `Remittances (Advices Credit)... WHT` transaction).
-4. Case-insensitive, substring match (not exact-word) — the keywords
-   themselves are inconsistent case (`REVERSAL` vs `reverse` vs
-   `Reversed Wrongly Posted Entry`) because that's literally how the
-   banks write them.
-5. Mark matching transactions `is_reversal: true`.
+- Arithmetic is exact to the paisa (two decimals). Never round, never allow a tolerance the rule does not state.
+- Do the arithmetic, then write the numbers in the evidence: "2,167.77 + 1,436.00 − 0.00 = 3,602.77 = closing 3,602.77".
+- If you cannot complete a check (a figure is missing or unreadable), the check **fails**. Never guess a pass.
+- Judge each check by its rule only. Do not pass a failed check because the explanation seems innocent —
+  explaining is the person's job; your job is to report.
+- A check that fails is reported once, with the rows involved (`row` numbers).
 
-## What to do with a flagged reversal
+## The checklist
 
-Don't just drop it. A reversal usually has a paired original
-transaction it's cancelling out — if you can identify the pair (same
-amount, opposite debit/credit, close in date), net them to zero and
-note both references. If you can't confidently pair it, keep the
-reversal as its own line in the exceptions list rather than guessing —
-a wrongly-netted reversal is worse than an unresolved one.
+1. **statement_identity** — The bank printed on the statement (`header.bank_name`) is the same bank as the
+   envelope's `bank_name`. Ignore case, punctuation and the words "Limited/Ltd/The/Bank". Fail if they name
+   different banks, or if the statement prints no bank name.
 
-## Preparing entries for FMS upload
+2. **rows_complete** — Every transaction has a `date`, a `description`, and exactly one of `debit`/`credit`
+   with a positive amount. Fail if any row breaks this; list the rows.
 
-For every transaction that is **not** a reversal (or is a reversal
-you've successfully paired and netted to zero, so there's nothing left
-to upload for that pair):
+3. **balance_rollforward** — opening + total credits − total debits = closing.
+   Opening: `header.opening_balance`; if null, derive it from the first row in statement order
+   (first balance − its credit + its debit). Closing: `header.closing_balance`; if null, the running balance
+   on the last row. Fail if the two sides differ by any amount, or if neither opening nor closing can be found.
 
-```json
-{
-  "date": "12/03/2026",
-  "description": "Remittances (Advices Credit) Voucher#20260312-10123275 WHT",
-  "dr_cr": "+",
-  "amount": "1436.00",
-  "is_reversal": false
-}
-```
+4. **running_balance?** — For every row, previous balance + credit − debit = this row's balance, walking in
+   the statement's `order` (for `newest_first`, walk from the bottom up). `not_applicable` only when the
+   layout prints no running balance. Fail on the first row that breaks; name it and show its arithmetic.
 
-`dr_cr`: mirror the statement's own column — a **Credit** on the bank
-statement is money coming in to this account (`+`); a **Debit** is
-money going out (`-`). This hasn't been separately confirmed by CDC
-beyond the one FMS format example in `context.txt`
-(`30/09/2026,Profit/Mark-up ,-,0,29899.05`), so treat it as the working
-default and flag it as something to confirm with CDC during the
-session if the sign ever looks backwards once GL Close behaviour is
-demonstrated.
+5. **printed_totals?** — The statement's printed totals (debits, credits, and counts if printed) equal the sums
+   and counts of the transactions. `not_applicable` only when the statement prints no totals.
 
-Hand the full list — reversals excluded/netted, everything else dated
-and signed — to `fms-upload-formatter.md`.
+6. **reversal_keywords** — Call `get_reversal_keywords()`. Find this bank's list: by its Annexure-A code
+   (ZTBL = Zarai Taraqiati Bank Limited, HBL = Habib Bank Limited, MCB, NBP, …) or by its full name as a key.
+   HBL Microfinance Bank is not HBL. Match each keyword case-insensitively as a substring of the full
+   description, including wrapped continuation lines. Fail if any row matches (list the rows and keywords),
+   or if the bank has no list at all. If the list is marked provisional, say "provisional keywords" in the evidence.
 
-## Edge cases to watch for (seen in the real sample set)
+7. **offsetting_pairs** — A debit and a credit of exactly the same amount, both 1,000.00 or more, anywhere in
+   the statement. Fail if any such pair exists (list both rows). Do not net or explain pairs yourself — a
+   person decides whether it is a return, a duplicate or a normal transfer.
 
-- A single statement can have multiple reversals from different
-  causes (e.g. WHT reversal vs. a returned cheque) — don't assume
-  there's at most one per statement.
-- The bank-code lookup needs care: `get_reversal_keywords()` keys are
-  short codes (`ZTBL`, `HBL`, `MCB`...), but `list_bank_statements()`
-  returns full legal names (`"Zarai Taraqiati Bank Limited"`) or, for
-  some samples, a filename-derived short form. Build an explicit
-  mapping rather than string-matching the full name against the code
-  — a few of the sample statements' bank names don't obviously reduce
-  to their Annexure-A code (ask CDC to confirm the mapping for any
-  bank you're not sure of, rather than guessing).
-- Some banks in the real sample set (BOK, NBP, ABHI, MMBL, First
-  Microfinance, U-Micro, HBL Microfinance) have **no entry at all** in
-  Annexure-A — only the 13 banks CDC confirmed are covered. For a
-  statement from a bank not in that list, say so explicitly rather
-  than silently treating every transaction as non-reversal; flag it as
-  needing a keyword from CDC.
+## Decision
+
+- **ready** — every required check is `pass` (or `not_applicable` where its rule allows). Put every
+  transaction in `lines` as `{"date", "description", "dr_cr", "amount"}`: `+` for a credit, `-` for a debit.
+- **needs_review** — any check failed. `reason_code` is the name of the first failed check in checklist order;
+  `reasons` lists each failed check in one sentence with its rows and numbers. `lines` stays empty.
+- **blocked** — only when there is no transaction list at all to check.
+
+Report all seven checks in `checks`, in this order, every time — including the ones that pass.
+
+## Examples from real statements
+
+- A 14,000,000.00 RTGS outflow, a 14,000,000.00 inward RTGS credit, and a second 14,000,000.00 outflow:
+  **offsetting_pairs fails** (rows of the pair). needs_review — even if the balances roll forward.
+- A banker's cheque debit of 454,761.03 and a credit of 454,761.03 later in the month:
+  **offsetting_pairs fails**. If a description also contains a keyword, **reversal_keywords fails** too;
+  `reason_code` is `reversal_keywords` (the first in order).
+- Envelope says "The First MicroFinanceBank" but the statement header prints "ABHI Microfinance Bank":
+  **statement_identity fails**. Report the other checks too.
+- Three rows whose running balance does not follow from the row above: **running_balance fails**, naming the
+  first row that breaks.
+- Balances roll forward, totals match, no keywords, no pairs: **ready**, with every row in `lines`.
+
+## Not in scope yet
+
+Matching against FMS's own ledger (three-way matching) waits for CDC's FMS export; the checklist above works
+from the statement alone.
