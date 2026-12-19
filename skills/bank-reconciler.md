@@ -30,9 +30,17 @@ Work only from these and the tools below. Privacy tokens are values: compare and
 
 ## The checklist
 
-1. **statement_identity** — The bank printed on the statement (`header.bank_name`) is the same bank as the
-   envelope's `bank_name`. Ignore case, punctuation and the words "Limited/Ltd/The/Bank". Fail if they name
-   different banks, or if the statement prints no bank name.
+1. **statement_identity** — The statement belongs to the bank it is listed under (the envelope's `bank_name`).
+   Pass if either is true:
+   - the bank printed on the statement (`header.bank_name`, letterhead, product or branch line) names the same
+     bank, by full name or its known short code — ignore case, punctuation and "Limited/Ltd/The/Bank/Financial
+     Institutions". Known codes: BOK = The Bank of Khyber, BOP = The Bank of Punjab, NBP = National Bank of
+     Pakistan, ZTBL = Zarai Taraqiati Bank Limited, FMFB = The First MicroFinanceBank, MMBL = Mobilink
+     Microfinance Bank, UMFB / U Bank = U Microfinance Bank, ABHI = ABHI Microfinance Bank, HBL MfB = HBL
+     Microfinance Bank (not HBL);
+   - the account number printed on the statement is identical to the envelope's `account_no` (same digits, or
+     the same privacy token).
+   Fail if the statement names a different bank, or if neither the name/code nor the account number matches.
 
 2. **rows_complete** — Every transaction has a `date`, a `description`, and exactly one of `debit`/`credit`
    with a positive amount. Fail if any row breaks this; list the rows.
@@ -55,9 +63,12 @@ Work only from these and the tools below. Privacy tokens are values: compare and
    description, including wrapped continuation lines. Fail if any row matches (list the rows and keywords),
    or if the bank has no list at all. If the list is marked provisional, say "provisional keywords" in the evidence.
 
-7. **offsetting_pairs** — A debit and a credit of exactly the same amount, both 1,000.00 or more, anywhere in
-   the statement. Fail if any such pair exists (list both rows). Do not net or explain pairs yourself — a
-   person decides whether it is a return, a duplicate or a normal transfer.
+7. **offsetting_pairs** — A credit that points back to a debit on the same statement: same amount to the paisa,
+   opposite direction, **and** a link between them — the credit's description contains the debit's cheque,
+   instrument or reference number, or a return-type word (return, returned, reversal, reversed, rev, refund,
+   bounce, dishonour, cancel). Fail if any such linked pair exists (list both rows and the link). Same-amount
+   movements with no link are normal treasury flows on fund accounts and pass. Do not net or explain pairs
+   yourself — a person decides.
 
 ## Decision
 
@@ -71,16 +82,18 @@ Report all seven checks in `checks`, in this order, every time — including the
 
 ## Examples from real statements
 
-- A 14,000,000.00 RTGS outflow, a 14,000,000.00 inward RTGS credit, and a second 14,000,000.00 outflow:
-  **offsetting_pairs fails** (rows of the pair). needs_review — even if the balances roll forward.
-- A banker's cheque debit of 454,761.03 and a credit of 454,761.03 later in the month:
-  **offsetting_pairs fails**. If a description also contains a keyword, **reversal_keywords fails** too;
-  `reason_code` is `reversal_keywords` (the first in order).
-- Envelope says "The First MicroFinanceBank" but the statement header prints "ABHI Microfinance Bank":
-  **statement_identity fails**. Report the other checks too.
+- A 100,000,000.00 RTGS outflow and an incoming RTGS credit of 100,000,000.00 with its own, different reference:
+  **offsetting_pairs passes** (no link) — routine treasury movement.
+- A banker's cheque 67582901 debited 454,761.03, and a credit of 454,761.03 whose description mentions cheque
+  67582901 (or "returned"): **offsetting_pairs fails** (linked). If a description also contains the bank's
+  keyword, **reversal_keywords fails** too; `reason_code` is `reversal_keywords` (the first in order).
+- The statement prints "BOK Financial Institutions SA" and the envelope lists "The Bank of Khyber":
+  **statement_identity passes** (BOK is its code).
+- Envelope lists "The First MicroFinanceBank" but the statement header prints "ABHI Microfinance Bank" and the
+  account number differs: **statement_identity fails**. Report the other checks too.
 - Three rows whose running balance does not follow from the row above: **running_balance fails**, naming the
   first row that breaks.
-- Balances roll forward, totals match, no keywords, no pairs: **ready**, with every row in `lines`.
+- Balances roll forward, totals match, no keywords, no linked pairs: **ready**, with every row in `lines`.
 
 ## Not in scope yet
 
