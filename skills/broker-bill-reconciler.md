@@ -35,6 +35,26 @@ period mismatch is exactly one of the things you're checking for.
 > find exactly 3 flagged bills out of 30; that's by design, not a bug
 > in your logic.
 
+## Checklist (report every check, every time)
+
+Required checks: liability_row_found, amount_match, period_match
+
+Report exactly these three checks in `checks`, in this order, each with `result` (`pass` or `fail`) and
+`evidence` (the values you compared). **Do not add checks of your own.** In particular, do not re-add the
+bill's components (brokerage, WHT, SST) to test its net amount: bills withhold some SST columns rather than add
+them, so the components do not sum in one fixed way, and reading the bill is `broker-bill-reader.md`'s job.
+`net_amount` as the reader handed it is the bill's figure.
+
+1. **liability_row_found** — a liability row exists with the same `(broker_name, fund)` (identical tokens).
+   Fail → status `NOT_FOUND`; `amount_match` and `period_match` then fail too ("no liability row").
+2. **amount_match** — `net_amount` equals `expected_amount` to the paisa (strip commas, compare as numbers).
+3. **period_match** — the bill's `period` equals the liability row's `period`.
+
+**Decision:** `ready` only if all three pass. Otherwise `needs_review`, `reason_code` = the first failed check
+in this order, and `reasons` names every failed check with both values (and the signed difference for amounts).
+Always fill `record` as in Output below, with `status` = `OK`, `NOT_FOUND`, `AMOUNT_MISMATCH`,
+`PERIOD_MISMATCH`, or `AMOUNT_MISMATCH+PERIOD_MISMATCH`.
+
 ## Matching logic
 
 For each bill record from `broker-bill-reader.md`:

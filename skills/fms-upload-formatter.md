@@ -24,7 +24,9 @@ Five comma-separated fields, one transaction per line, e.g.:
 30/09/2026,Profit/Mark-up ,-,0,29899.05
 ```
 
-- `Date` — `DD/MM/YYYY`.
+- `Date` — `DD/MM/YYYY`. **UC1 (broker bills):** the payment run date — the `run_date` spAIne hands you
+  (ISO `YYYY-MM-DD`), rewritten as `DD/MM/YYYY`. Not the bill's period: a bill carries only a month, and CDC
+  posts the payment on the day it is run. **UC2:** each transaction's own date from the statement.
 - `Description` — free text. **Can and will contain pseudonym tokens**
   like `[BROKER_001]` or `[FUND_002]` if that's what came out of the
   earlier skills — that's expected and correct. Do not try to resolve
@@ -82,8 +84,8 @@ CDC to confirm once GL Close behaviour is demonstrated live, per
 
 Before calling either `write_fms_*` tool, check every entry has:
 
-- `date` actually in `DD/MM/YYYY` (not `YYYY-MM-DD` from an upstream
-  skill's `period` field — reformat it)
+- `date` actually in `DD/MM/YYYY` (an ISO `YYYY-MM-DD` such as `run_date` must be
+  reformatted)
 - `dr_cr` is exactly `-` or `+`, nothing else
 - `amount` is a plain decimal number as a string or number, commas
   stripped
