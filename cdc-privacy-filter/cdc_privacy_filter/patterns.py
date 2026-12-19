@@ -47,6 +47,13 @@ NTN_BARE_RE = re.compile(
 )
 NTN_RE = re.compile(NTN_STRUCTURED_RE.pattern + "|" + NTN_BARE_RE.pattern)
 
+# Cheque / instrument numbers after their label stay visible (see filter.py): "Cheque No. 67582901",
+# "Instr No: 1234567", "Chq # 556677", "Instrument Number 99887766". Only the number after the label, digits only.
+INSTRUMENT_REF_RE = re.compile(
+    r"\b(?:Instr(?:ument)?|Cheque|Cheq|Chq)\.?\s*(?:No|Number|Num|#)\.?\s*[:#]?\s*(\d{4,12})\b",
+    re.IGNORECASE,
+)
+
 # CNIC: 13 digits, with or without the standard 5-7-1 dash grouping.
 # Dashed form not seen in the current sample set but kept for production
 # (participant-facing uploads may include it): 42101-1234567-1

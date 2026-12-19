@@ -21,6 +21,7 @@ from .patterns import (
     NAME_CANON,
     NAME_PATTERNS,
     STRUCTURED_PATTERNS,
+    INSTRUMENT_REF_RE,
     find_contextual_person_spans,
 )
 
@@ -130,6 +131,11 @@ class PrivacyFilter:
         # Layer 1 tagged "[FUND_001]" itself as a secret, producing
         # "[[SECRET_001]]" and breaking the fund match downstream.
         claimed: list[tuple[int, int]] = [m.span() for m in _PLACEHOLDER_RE.finditer(text)]
+        # A cheque or instrument number printed after its label ("Cheque No. 67582901", "Instr No: 1234567") is a
+        # banking reference, not personal data, and reconciliation links rows by it. Found in the spAIne pilot
+        # (2026-12-19): a 7-digit instrument number was masked as a tax number (NTN), so the reconciler could not
+        # tell whether a credit pointed back to a cheque debit, and decided differently from run to run.
+        claimed += [m.span(1) for m in INSTRUMENT_REF_RE.finditer(text)]
 
         def overlaps(a_start: int, a_end: int) -> bool:
             return any(a_start < c_end and c_start < a_end for c_start, c_end in claimed)
