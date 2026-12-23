@@ -74,3 +74,19 @@ def test_known_names_are_masked_in_every_spelling():
 def test_a_lone_capitals_word_or_banking_phrase_from_a_line_is_not_a_name():
     assert not any(map(M._could_be_a_name, ("KARACHI", "PROFIT", "GLAXO", "YIELD SCHEME", "CDC HOUSE", "Chq Chgs", "rtgs")))
     assert all(map(M._could_be_a_name, ("SANA MIRZA", "Ayesha", "john.miller", "asiddiqui")))
+
+
+def test_a_banking_word_beside_a_name_stays_readable():
+    class Whole(LineOnly):
+        NAMES = ("RTGS Outward Tran", "TRUSTEE Sana Mirza")
+
+        def __call__(self, texts, **kw):
+            if len(texts) == 1 and "\n" in texts[0]:           # the page: only the name, plus an unsure "PKR"
+                t = texts[0]
+                return [[{"entity_group": g, "score": s, "word": w, "start": t.index(w), "end": t.index(w) + len(w)}
+                         for g, s, w in (("private_person", 0.99, "Sana Mirza"), (M.UNSURE_PERSON, 0.3, "PKR"))]]
+            return super().__call__(texts, **kw)
+    b = M.OpenAIPrivacyFilterBackend()
+    b._pipeline = Whole()
+    text = "RTGS Outward Tran 3,140,000.00\nCDC TRUSTEE Sana Mirza\nbalance PKR"
+    assert [s.text for s in b.detect(text)] == ["Sana Mirza"]

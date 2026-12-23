@@ -181,16 +181,21 @@ _SIGN_IN_NAME_RE = re.compile(r"(?<![\w@/.:-])[a-z]{2,}(?:[._](?!(?:com|net|org|
 
 # Read alone, a line gives the model less to go on, and statements and bills are full of capitals. Words the reader
 # and reconciler need, which it took for names on the sample documents.
-_BANKING_WORDS = frozenset("""account amount balance bank branch cash cdc charges cheque chgs chq clearing commission credit
-debit deposit dividend fed fund funds house income inward issued order otc outward paid pay payment profit purchase raast
-reg rtgs sale scheme service sir tax transfer trustee yield""".split())
+_BANKING_WORDS = frozenset("""ac acc account amount balance bank branch cash cdc charges cheque chgs chq clearing commission credit
+current customer debit deposit dividend fed from fund funds house ibft income instr inward issued izafa munafa no on order otc
+outward paid pay payment pkr pkrs profit purchase raast reg rtgs sale saving savings scheme service sir tax to tran
+transaction transfer trf trustee yield""".split())
 
 
 def _could_be_a_name(found: str) -> bool:
     words = re.findall(r"[^\W\d_]+", found)
     if len(words) == 1 and found.isupper():
         return False                                         # KARACHI, PROFIT, GLAXO: one word in capitals says little
-    return not all(w.lower() in _BANKING_WORDS for w in words)
+    return not _only_banking_words(found)
+
+
+def _only_banking_words(found: str) -> bool:
+    return all(w.lower() in _BANKING_WORDS for w in re.findall(r"[^\W\d_]+", found))
 
 
 def _as_prose(line: str) -> str:
@@ -358,7 +363,8 @@ class OpenAIPrivacyFilterBackend:
             if not open_:
                 continue
             piece = self._whole_words(text, open_[0], open_[-1] + 1)
-            if piece and not any(i in taken for i in range(piece.start, piece.end)):
+            # What is left of "TRUSTEE SANA MIRZA" once the name is taken is a banking word, not a name.
+            if piece and not _only_banking_words(piece.text) and not any(i in taken for i in range(piece.start, piece.end)):
                 spans.append(piece)
                 taken.update(range(piece.start, piece.end))
         spans.sort(key=lambda s: s.start)
@@ -459,6 +465,8 @@ class OpenAIPrivacyFilterBackend:
                         start -= 1
                     while end < len(text) and text[end].isalnum():
                         end += 1
+                    if ent["entity_group"] == UNSURE_PERSON and _only_banking_words(text[start:end]):
+                        continue
                     # Found by the 2026-12-11 UC1/UC2 recall measurement:
                     # the model tagged part of a money amount in a broker
                     # bill's brokerage column as a DATE, leaving
