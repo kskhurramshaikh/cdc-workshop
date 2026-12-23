@@ -157,7 +157,7 @@ class _FakePipeline:
         self.entities_by_chunk = entities_by_chunk
         self.calls: list = []  # each entry: the exact argument passed
 
-    def __call__(self, inp):
+    def __call__(self, inp, **kwargs):
         self.calls.append(inp)
         if isinstance(inp, list):
             return [self.entities_by_chunk.get(c, []) for c in inp]

@@ -96,3 +96,15 @@ The regex-only tests (`test_filter.py`) always run, offline, with no
 extra dependencies. The Layer-1 model tests (`test_model_backend.py`)
 auto-skip unless `torch`/`transformers` are installed and the model is
 reachable — install the optional extra first: `pip install -e ".[model]"`.
+
+## Names on web pages and statements
+
+The model reads text in long blocks, where it often takes a name among buttons, menus or capitals for an ordinary
+word. So names are also looked for line by line, a name that narrowly loses is kept, and a name found once is masked
+in every spelling. Set `PrivacyFilter.known_names` to names the app already knows (such as who is signed in).
+
+Measure it with `python evals/run_names.py held` (add `--old` for the behaviour before). Use the `tune` set for
+choosing settings and the `held` set only for reporting. All names in both are invented.
+
+Speed: `SARHAD_DTYPE=float32` is about 4 times faster on a PC but needs about 6 GB of memory. Do not set it on the
+hosted service, which has 4 GB. `SARHAD_TORCH_THREADS` overrides the default of at most 6 threads.

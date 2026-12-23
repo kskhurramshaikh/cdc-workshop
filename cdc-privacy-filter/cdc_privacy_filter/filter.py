@@ -108,6 +108,33 @@ def _propagate_known_pii_values(text: str, spans: list[Span]) -> list[Span]:
 
 
 
+def _name_forms_re(name: str) -> re.Pattern | None:
+    """Every usual way of writing a full name: "Sana Mirza", "SANA MIRZA", "sana.mirza", "sana_mirza", "smirza"."""
+    words = re.findall(r"[^\W\d_]+", name)
+    if len(words) < 2 or len(words[0]) < 2 or len(words[-1]) < 3:
+        return None
+    first, last = re.escape(words[0]), re.escape(words[-1])
+    whole = r"[ ._-]?".join(map(re.escape, words))
+    if len(words) > 2 and len(words[1]) >= 3:                # "SANA MIRZA MEEZAN BANK": the person is the first two
+        whole += rf"|{first}[ ._-]?{re.escape(words[1])}"
+    forms = [whole, rf"{first}[ ._-]?{last}"] + ([rf"{first[0]}[._]?{last}"] if len(last) >= 4 else [])
+    return re.compile(rf"(?<![^\W_])(?:{'|'.join(forms)})(?![^\W_])", re.IGNORECASE)
+
+
+def _propagate_name_forms(text: str, spans: list[Span], known: set[str] = frozenset()) -> list[Span]:
+    """Once a full name is known in a text, its other spellings there are the same person and are masked too."""
+    out = list(spans)
+    for name in {" ".join(s.text.split()).lower() for s in spans if s.category == "PERSON"} | known:
+        pattern = _name_forms_re(name)
+        for m in pattern.finditer(text) if pattern else ():
+            touching = [s for s in out if s.start < m.end() and m.start() < s.end]
+            if any(s.category != "PERSON" or (s.start <= m.start() and m.end() <= s.end) for s in touching):
+                continue                                     # already covered, or part of something else masked
+            start, end = min([m.start(), *(s.start for s in touching)]), max([m.end(), *(s.end for s in touching)])
+            out = [s for s in out if s not in touching] + [Span(start, end, "PERSON", text[start:end])]
+    return out
+
+
 # A pseudonym this filter itself produced, e.g. [BROKER_003] or [ACCOUNT_NO_012].
 _PLACEHOLDER_RE = re.compile(r"\[[A-Z][A-Z_]*_\d{3,}\]")
 
@@ -119,6 +146,9 @@ class PrivacyFilter:
     ):
         self.context_map = context_map if context_map is not None else ContextMap()
         self.model_backend = model_backend if model_backend is not None else NoOpModelBackend()
+        # Names the app already knows, such as who is signed in. Always masked, in every spelling, whatever the
+        # model thinks: a sign-in name like "asiddiqui" can look like nothing at all to it.
+        self.known_names: set[str] = set()
 
     # -- redaction ----------------------------------------------------
 
@@ -226,7 +256,7 @@ class PrivacyFilter:
             spans.append(span)
             claimed.append((span.start, span.end))
 
-        spans = _propagate_known_pii_values(text, spans)
+        spans = _propagate_name_forms(text, _propagate_known_pii_values(text, spans), self.known_names)
         spans.sort(key=lambda s: s.start)
         return spans
 

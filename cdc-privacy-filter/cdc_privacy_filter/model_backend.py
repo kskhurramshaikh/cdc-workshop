@@ -62,6 +62,7 @@ and is reset at the start of each one.
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from typing import NamedTuple, Protocol
@@ -148,6 +149,57 @@ def _is_money_run(text: str, start: int, end: int) -> bool:
     return bool(_MONEY_RUN_RE.fullmatch(text[start:end]))
 
 
+# The model names 8 kinds of PII or "not PII" for every token, and the pipeline passes on only the winner. So the
+# uncertain band above never saw a name that lost narrowly to "not PII" ("John Miller" on a web page scored 0.22
+# and was let through). Such tokens are handed on under this label instead of being lost.
+UNSURE_PERSON = "unsure_person"
+_LABEL_TO_CATEGORY[UNSURE_PERSON] = "PERSON"
+
+
+def _unsure_people(pre_entities: list[dict], id2label: dict, floor: float) -> list[dict]:
+    """Runs of tokens whose best label is "not PII" but whose total score for being part of a name reaches floor."""
+    person = [i for i, label in id2label.items() if label.endswith("private_person")]
+    out: list[dict] = []
+    last = None
+    for e in pre_entities:
+        score = float(sum(e["scores"][i] for i in person))
+        if id2label[int(e["scores"].argmax())] == "O" and score >= floor:
+            if last == e["index"] - 1:
+                out[-1].update(end=e["end"], score=max(out[-1]["score"], score))
+            else:
+                out.append({"entity_group": UNSURE_PERSON, "score": score, "word": e["word"],
+                            "start": e["start"], "end": e["end"]})
+            last = e["index"]
+    return out
+
+
+_LETTERS_RE = re.compile(r"[^\W\d_]{2}")
+_CAPITALS_RE = re.compile(r"(?<!\w)[A-Z]{3,}(?!\w)")
+_SIGN_IN_NAME_RE = re.compile(r"(?<![\w@/.:-])[a-z]{2,}(?:[._](?!(?:com|net|org|pk|io|html?|pdf|csv|xlsx?)\b)[a-z]{2,}){1,2}"
+                              r"(?![\w@/:-]|\.\w)")
+
+
+# Read alone, a line gives the model less to go on, and statements and bills are full of capitals. Words the reader
+# and reconciler need, which it took for names on the sample documents.
+_BANKING_WORDS = frozenset("""account amount balance bank branch cash cdc charges cheque chgs chq clearing commission credit
+debit deposit dividend fed fund funds house income inward issued order otc outward paid pay payment profit purchase raast
+reg rtgs sale scheme service sir tax transfer trustee yield""".split())
+
+
+def _could_be_a_name(found: str) -> bool:
+    words = re.findall(r"[^\W\d_]+", found)
+    if len(words) == 1 and found.isupper():
+        return False                                         # KARACHI, PROFIT, GLAXO: one word in capitals says little
+    return not all(w.lower() in _BANKING_WORDS for w in words)
+
+
+def _as_prose(line: str) -> str:
+    """The same line with "SANA MIRZA" and "sana.mirza" both written "Sana Mirza", which the model knows far better.
+    Every character keeps its place, so what is found here is at the same position in the real line."""
+    line = _SIGN_IN_NAME_RE.sub(lambda m: re.sub(r"[._]", " ", m[0]).title(), line)
+    return _CAPITALS_RE.sub(lambda m: m[0].capitalize(), line)
+
+
 class OpenAIPrivacyFilterBackend:
     """Layer 1: wraps the `openai/privacy-filter` token-classification
     model. Loads lazily on first `detect()` call (not at construction)
@@ -166,7 +218,9 @@ class OpenAIPrivacyFilterBackend:
     MAX_CHUNK_CHARS = 3000
     CHUNK_OVERLAP_CHARS = 150
 
-    def __init__(self, min_score: float = 0.5, uncertain_floor: float = 0.2):
+    def __init__(self, min_score: float = 0.5, uncertain_floor: float = 0.2, check_lines: bool = True):
+        # Also show the model each line on its own, for names only. See _names_by_line().
+        self.check_lines = check_lines
         self.min_score = min_score
         # Entities scoring below this are treated as noise and dropped,
         # same as before this file tracked confidence at all. Entities
@@ -186,7 +240,8 @@ class OpenAIPrivacyFilterBackend:
         if self._pipeline is not None:
             return
         try:
-            from transformers import pipeline
+            import torch
+            from transformers import TokenClassificationPipeline, pipeline
         except ImportError as exc:  # pragma: no cover - exercised via fallback test
             raise ImportError(
                 "OpenAIPrivacyFilterBackend requires `torch` and `transformers` "
@@ -199,11 +254,25 @@ class OpenAIPrivacyFilterBackend:
             "cached locally afterwards; no PII leaves this machine)...",
             file=sys.stderr,
         )
+        floor = self.uncertain_floor
+
+        class _KeepsUnsureNames(TokenClassificationPipeline):
+            def aggregate(self, pre_entities, aggregation_strategy):
+                found = super().aggregate(pre_entities, aggregation_strategy)
+                return found + _unsure_people(pre_entities, self.model.config.id2label, floor)
+
         self._pipeline = pipeline(
             task="token-classification",
             model=self.MODEL_ID,
             aggregation_strategy="simple",
+            pipeline_class=_KeepsUnsureNames,
+            # The weights are stored as bfloat16, which most PC processors only emulate. SARHAD_DTYPE=float32 is about
+            # 4 times faster but takes twice the memory (about 6 GB), so it is a choice for each machine: the hosted
+            # service has 4 GB and must not use it.
+            dtype=getattr(torch, os.environ["SARHAD_DTYPE"]) if os.environ.get("SARHAD_DTYPE") else "auto",
         )
+        # More threads than fast cores makes this model slower: 4.6 s with 6 threads, 20.7 s with 14, on the same text.
+        torch.set_num_threads(int(os.environ.get("SARHAD_TORCH_THREADS") or min(6, torch.get_num_threads())))
 
     def _chunk_offsets(self, text: str) -> list[int]:
         """Start offsets for MAX_CHUNK_CHARS-sized, overlapping chunks,
@@ -231,7 +300,78 @@ class OpenAIPrivacyFilterBackend:
     # MAX_CHUNK_CHARS itself exists for.
     PIPELINE_BATCH_SIZE = 8
 
+    LINE_BATCH_SIZE = 32
+
+    def _names_by_line(self, text: str) -> list[Span]:
+        """Names found when each line is read on its own.
+
+        In a long run of buttons, menus and table cells the model often decides a name is not a name; the same line
+        alone is clear to it ("John Miller": 0.22 in the page, 1.00 alone). Names only: amounts, dates and numbers
+        need the lines around them. Each different line is read once, shortest first so a batch has little padding."""
+        places: dict[str, list[int]] = {}
+        for m in re.finditer(r"[^\n]+", text):
+            line = m[0].strip()
+            if _LETTERS_RE.search(line):
+                for form in {line, _as_prose(line)}:
+                    places.setdefault(form, []).append(m.start() + m[0].index(line))
+        lines = sorted(places, key=len)
+        if len(lines) < 2:
+            return []                                        # one line: the main pass has already read it alone
+        out = []
+        for line, entities in zip(lines, self._pipeline(lines, batch_size=self.LINE_BATCH_SIZE)):
+            names: list[list[int]] = []
+            for ent in entities:
+                if _LABEL_TO_CATEGORY.get(ent["entity_group"]) != "PERSON" or ent["score"] < self.min_score \
+                        or ent["entity_group"] == UNSURE_PERSON:
+                    continue
+                if names and int(ent["start"]) - names[-1][1] <= 1:
+                    names[-1][1] = int(ent["end"])           # the model hands over "EMILY" and "CARTER" separately
+                else:
+                    names.append([int(ent["start"]), int(ent["end"])])
+            for start, end in names:
+                for at in places[line]:
+                    out.append(self._whole_words(text, at + start, at + end))
+        return [s for s in out if s and _could_be_a_name(s.text)]
+
+    @staticmethod
+    def _whole_words(text: str, start: int, end: int) -> Span | None:
+        while start < end and not text[start].isalnum():
+            start += 1
+        while end > start and not text[end - 1].isalnum():
+            end -= 1
+        if start >= end:
+            return None
+        while start > 0 and text[start - 1].isalnum():
+            start -= 1
+        while end < len(text) and text[end].isalnum():
+            end += 1
+        return Span(start, end, "PERSON", text[start:end])
+
     def detect(self, text: str) -> list[Span]:
+        spans = self._detect_in_blocks(text)
+        if not (self.check_lines and text.strip()):
+            return spans
+        # Fill in only what the main pass left open, so everything it found stays exactly as it was.
+        taken = {i for s in spans for i in range(s.start, s.end)}
+        for s in self._names_by_line(text):
+            open_ = [i for i in range(s.start, s.end) if i not in taken]
+            if not open_:
+                continue
+            piece = self._whole_words(text, open_[0], open_[-1] + 1)
+            if piece and not any(i in taken for i in range(piece.start, piece.end)):
+                spans.append(piece)
+                taken.update(range(piece.start, piece.end))
+        spans.sort(key=lambda s: s.start)
+        joined: list[Span] = []
+        for s in spans:                                      # "John" from one pass and "Miller" from the other
+            if joined and joined[-1].category == s.category == "PERSON" and 0 <= s.start - joined[-1].end <= 1 \
+                    and text[joined[-1].end:s.start] in ("", " ", "."):
+                joined[-1] = Span(joined[-1].start, s.end, "PERSON", text[joined[-1].start:s.end])
+            else:
+                joined.append(s)
+        return joined
+
+    def _detect_in_blocks(self, text: str) -> list[Span]:
         self.last_uncertain_count = 0
         if not text.strip():
             return []
@@ -278,7 +418,7 @@ class OpenAIPrivacyFilterBackend:
                     # too many uncertain spans to auto-process.
                     if score < self.uncertain_floor:
                         continue
-                    if score < self.min_score:
+                    if score < self.min_score and ent["entity_group"] != UNSURE_PERSON:
                         self.last_uncertain_count += 1
                     category = _LABEL_TO_CATEGORY.get(ent["entity_group"])
                     if category is None:
